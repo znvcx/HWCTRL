@@ -352,6 +352,24 @@ public class LightEngineTests
     public void Memory_colors_are_rounded(byte from, byte to) => Assert.Equal(new Rgb(to, to, to), LightEngine.Coarse(new(from, from, from)));
 
     [Fact]
+    public void Reactive_effect_gives_all_zones_the_same_smoothed_color_per_frame()
+    {
+        var temp = 35.0;
+        var r = new Recorder();
+        var cfg = new AppConfig { Light = { On = true, Touched = true, Effect = new() { Kind = "temperature", Source = "cpu.temp" } } };
+        using (var e = new LightEngine(r, cfg, () => new("", new("cpu", temp, 10, null, null), null, null, [], [])))
+        {
+            e.Start();
+            Thread.Sleep(150);
+            temp = 90.0;
+            Thread.Sleep(300);
+        }
+        var mouseFrames = r.Sent.Where(x => x.Key == "mouse").Select(x => x.Leds).ToList();
+        Assert.NotEmpty(mouseFrames);
+        Assert.All(mouseFrames, leds => Assert.Single(leds.Distinct()));
+    }
+
+    [Fact]
     public void OpenRgbBackend_and_ChildProcesses_dispose_cleanly_and_idempotently()
     {
         using var job = new ChildProcesses();

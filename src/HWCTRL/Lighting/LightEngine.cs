@@ -39,6 +39,8 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
     void Draw(double now)
     {
         var s = readings();
+        var smoothed = new Dictionary<string, double?>();
+        double? ReadSmooth(string source) => smoothed.TryGetValue(source, out var v) ? v : smoothed[source] = Smooth(source, s);
         if (_spot is { } old && now - old.Start > Spot.Length) _spot = null;
         var spot = _spot;
         var frame = new Dictionary<string, Rgb[][]>();
@@ -61,7 +63,7 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
                         continue;
                     }
                     if (!on) continue;
-                    Effects.Render(fx, now, Smooth(fx.Source, s), zones[i]);
+                    Effects.Render(fx, now, ReadSmooth(fx.Source), zones[i]);
                     for (var j = 0; j < zones[i].Length; j++) zones[i][j] = zones[i][j].Scale(brightness);
                 }
                 frame[d.Key] = zones;
