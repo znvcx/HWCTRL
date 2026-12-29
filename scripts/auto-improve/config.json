@@ -3,14 +3,16 @@
   "stack": "C# / .NET (WinForms, WebView2), tests xUnit, interface web HTML/CSS/JS sans dépendance",
   "contextFile": "README.md",
   "projectRule": "Respecte l'architecture et les conventions existantes du projet, n'ajoute aucune dépendance, garde la langue des textes et des commentaires déjà en place. Sur cette machine, le SDK .NET est dans %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe (et non dans C:\\Program Files\\dotnet\\dotnet.exe) : utilise-le pour compiler ou lancer dotnet test.",
-  "protectedText": ".env*, .github/workflows/",
+  "protectedText": ".env*, .github/workflows/, scripts/auto-improve/",
   "protectedPaths": [
     ".env*",
-    ".github/workflows/"
+    ".github/workflows/",
+    "scripts/auto-improve/"
   ],
   "protected": [
     "^\\.env[^/]*",
-    "^\\.github/workflows/"
+    "^\\.github/workflows/",
+    "^scripts/auto-improve/"
   ],
   "changelog": false,
   "checks": [
@@ -21,6 +23,10 @@
     {
       "label": "tests .NET",
       "command": "if exist \"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" (\"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" test tests\\HWCTRL.Tests --nologo) else (dotnet test tests\\HWCTRL.Tests --nologo)"
+    },
+    {
+      "label": "compilation Release",
+      "command": "if exist \"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" (\"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" build src\\HWCTRL\\HWCTRL.csproj -c Release --nologo) else (dotnet build src\\HWCTRL\\HWCTRL.csproj -c Release --nologo)"
     }
   ],
   "allowedBash": [

@@ -48,6 +48,6 @@ Tant qu'il est ouvert, HWCTRL donne la température du processeur et de la carte
 | `src/HWCTRL/App` | Fenêtre, zone de notification, liaison avec l'interface |
 | `src/HWCTRL/web` | Interface (HTML, CSS, JavaScript sans dépendance) |
 
-Ajouter un effet : une ligne dans `Effects.Kinds`, une dans `Effects.Render`, une dans `EFFECTS` (`app.js`).
+Ajouter un effet : une ligne dans `Catalog.Effects` (`src/HWCTRL/Core/Catalog.cs`) et son rendu dans `Effects.Render` (`src/HWCTRL/Lighting/Effects.cs`).
 
 Réglages et journal : `%APPDATA%\HWCTRL`.

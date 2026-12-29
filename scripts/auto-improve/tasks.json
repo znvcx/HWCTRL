@@ -5,7 +5,7 @@
     "title": "Validation des entrées, IPC WebView2 et commandes",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Repère les points d'entrée (messages JSON de Bridge.cs, arguments CLI dans Program.cs, lecture de configuration Config.cs, XML/tâches planifiées dans SystemIntegration.cs, appels sc.exe dans Rivals.cs, UI src/HWCTRL/web/*) : vérifie la validation/bornage des données, l'absence d'injection de commande, d'échappement XML manquant, d'injection HTML/DOM (pas de innerHTML/eval) et de secret écrit en dur."
+    "focus": "Repère les points d'entrée (messages JSON de Bridge.cs, arguments CLI dans Program.cs, lecture de configuration Config.cs, catalogue Catalog.cs, XML/tâches planifiées dans SystemIntegration.cs, appels sc.exe dans Rivals.cs, UI src/HWCTRL/web/*) : vérifie la validation/bornage des données, l'absence d'injection de commande, d'échappement XML manquant, d'injection HTML/DOM (pas de innerHTML/eval) et de secret écrit en dur."
   },
   {
     "id": "secu-acces",
@@ -13,7 +13,7 @@
     "title": "Droits Windows, isolation WebView2 et données sensibles",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Vérifie l'élévation UAC/admin (Program.cs), le chargement des DLL et exécutables système depuis Environment.SystemDirectory (AmdFan.cs, Rivals.cs, SystemIntegration.cs), l'isolation WebView2 (MainForm.cs : DenyCors, navigation restreinte à https://hwctrl.local/, DevTools hors débogueur), l'écoute OpenRGB sur 127.0.0.1 et l'absence de fuite de données sensibles dans les journaux et diagnostics."
+    "focus": "Vérifie l'élévation UAC/admin (Program.cs), le chargement des DLL et exécutables système depuis Environment.SystemDirectory (AmdFan.cs, Rivals.cs, SystemIntegration.cs), l'accès matériel (LhmSource.cs, DemoSource.cs, Snapshot.cs) et RGB (Backend.cs), l'isolation WebView2 (MainForm.cs : DenyCors, navigation restreinte à https://hwctrl.local/, DevTools hors débogueur), l'écoute OpenRGB sur 127.0.0.1 et l'absence de fuite de données sensibles dans les journaux et diagnostics."
   },
   {
     "id": "secu-dependances",
@@ -28,14 +28,14 @@
     "area": "bugs",
     "title": "Erreurs de logique, courbes et cas limites",
     "scope": "fix",
-    "focus": "Cherche les erreurs de logique : régulation et courbes de ventilateurs (FanEngine.cs, HardwareLoop.cs), détection pompe à 100 %, hystérésis et sécurités thermiques (95 °C / 85 °C), effets lumineux et surcharges par appareil (Effects.cs, LightEngine.cs, src/HWCTRL/web/app.js), valeurs nulles/vides et arrondis."
+    "focus": "Cherche les erreurs de logique : régulation et courbes de ventilateurs (FanEngine.cs, HardwareLoop.cs), détection pompe à 100 %, hystérésis et sécurités thermiques (95 °C / 85 °C), effets lumineux, catalogue et surcharges par appareil (Catalog.cs, Effects.cs, LightEngine.cs, src/HWCTRL/web/app.js), valeurs nulles/vides et arrondis."
   },
   {
     "id": "bugs-erreurs",
     "area": "bugs",
     "title": "Gestion des erreurs, concurrence et ressources",
     "scope": "fix",
-    "focus": "Cherche les erreurs avalées sans trace, les exceptions cross-thread UI/boucle matérielle, les processus enfants orphelins (ChildProcesses.cs, OpenRgbBackend.cs), les ressources/IDisposable/minuteurs jamais libérés et les messages d'erreur peu clairs pour l'utilisateur."
+    "focus": "Cherche les erreurs avalées sans trace, les exceptions cross-thread UI/boucle matérielle, les processus enfants orphelins (ChildProcesses.cs, OpenRgbBackend.cs), l'acquisition et la libération des backends matériel/RGB (LhmSource.cs, DemoSource.cs, Snapshot.cs, Backend.cs), les ressources/IDisposable/minuteurs jamais libérés et les messages d'erreur peu clairs pour l'utilisateur."
   },
   {
     "id": "perf",
@@ -63,7 +63,21 @@
     "area": "tests",
     "title": "Un test sur une fonction importante",
     "scope": "fix",
-    "focus": "Choisis une fonction importante et peu testée (courbes/sécurité thermique dans FanEngine.cs, validation dans Config.cs, effets dans Effects.cs, détection de concurrents dans Rivals.cs) et ajoute un test xUnit ciblé dans tests/HWCTRL.Tests/. N'introduis pas de nouvel outil de test. Sur cette machine, utilise %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe test tests\\HWCTRL.Tests."
+    "focus": "Choisis une fonction importante et peu testée (courbes/sécurité thermique dans FanEngine.cs, validation dans Config.cs et Catalog.cs, effets dans Effects.cs, détection de concurrents dans Rivals.cs, routage/validation JSON dans Bridge.cs, simulation dans DemoSource.cs, boucle matérielle dans HardwareLoop.cs) et ajoute un test xUnit ciblé dans tests/HWCTRL.Tests/. N'introduis pas de nouvel outil de test. Sur cette machine, utilise %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe test tests\\HWCTRL.Tests."
+  },
+  {
+    "id": "tests-protocole",
+    "area": "tests",
+    "title": "Tests d'intégration du protocole WebView2",
+    "scope": "fix",
+    "focus": "Vérifie la cohérence et les échanges JSON entre Bridge.cs et src/HWCTRL/web/app.js (types de messages, noms de champs, validation/bornage des entrées, catalogue Catalog.cs et réponses catalog/config/tick/leds/devices/rivals) et ajoute des tests ciblés dans tests/HWCTRL.Tests/ sans nouvel outil de test."
+  },
+  {
+    "id": "packaging",
+    "area": "qualité",
+    "title": "Vérification du packaging Release et des scripts outils",
+    "scope": "fix",
+    "focus": "Vérifie la cohérence de build.ps1, Directory.Build.targets, src/HWCTRL/HWCTRL.csproj et tools/make-icon.ps1 (chemins, ressources embarquées, publication Release, vérification SHA-256 et gestion des erreurs) sans casser le build existant."
   },
   {
     "id": "qualite",
@@ -84,14 +98,14 @@
     "area": "qualité",
     "title": "Journaux et diagnostic des pannes",
     "scope": "fix",
-    "focus": "Vérifie que les erreurs critiques (matériel, OpenRGB, tâches planifiées, Bridge.cs) sont journalisées via Log.cs et diagnostiquées dans Diagnostic.cs (--check) avec un contexte utile sans fuite de données sensibles, et que les appels de processus externes ont des délais d'attente et messages actionnables."
+    "focus": "Vérifie que les erreurs critiques (matériel, LhmSource.cs, DemoSource.cs, Snapshot.cs, OpenRGB, Backend.cs, tâches planifiées, Bridge.cs) sont journalisées via Log.cs et diagnostiquées dans Diagnostic.cs (--check) avec un contexte utile sans fuite de données sensibles, et que les appels de processus externes ont des délais d'attente et messages actionnables."
   },
   {
     "id": "docs",
     "area": "documentation",
     "title": "Documentation et portabilité à jour",
     "scope": "fix",
-    "focus": "Compare README.md et LICENCES.md au code réel : build.ps1, commande de test, options --demo et --check, structure de src/HWCTRL/, prérequis PawnIO et comportement des sécurités thermiques. Corrige ce qui est faux ou obsolète."
+    "focus": "Compare README.md et LICENCES.md au code réel : build.ps1, commande de test, options --demo et --check, structure de src/HWCTRL/ (dont Catalog.cs), prérequis PawnIO et comportement des sécurités thermiques. Corrige ce qui est faux ou obsolète."
   },
   {
     "id": "audit-architecture",
