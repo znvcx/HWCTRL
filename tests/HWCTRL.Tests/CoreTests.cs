@@ -46,6 +46,22 @@ public class FanTests
     }
 
     [Fact]
+    public void Curve_step_smooths_asymmetrically_clamps_to_min_and_resets_on_null()
+    {
+        var c = new FanConfig { Mode = FanMode.Curve, Min = 30, Points = [new(30, 20), new(80, 100)] };
+        FanRegulator up = new(), down = new();
+        var baseUp = up.Step(c, 55, 50, 1)!.Value;
+        var baseDown = down.Step(c, 55, 50, 1)!.Value;
+
+        var rose = up.Step(c, 75, null, 1)!.Value - baseUp;
+        var fell = baseDown - down.Step(c, 35, null, 1)!.Value;
+        Assert.True(rose > fell);
+
+        Assert.Null(up.Step(c, null, null, 1));
+        Assert.Equal(30, up.Step(c, 30, null, 1));
+    }
+
+    [Fact]
     public void Missing_sensor_returns_fan_to_bios()
     {
         var (src, cfg) = (new FakeSource(), new AppConfig());
