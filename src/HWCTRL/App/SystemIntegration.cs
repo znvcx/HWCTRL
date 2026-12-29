@@ -1,0 +1,51 @@
+using System.Diagnostics;
+using System.Security;
+using System.Security.Principal;
+using Microsoft.Win32;
+
+namespace HwCtrl.App;
+
+static class SystemIntegration
+{
+    const string Task = "HWCTRL";
+
+    public static bool PawnIoInstalled
+    {
+        get { using var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PawnIO"); return k is not null; }
+    }
+
+    public static void OpenPawnIoPage() => Process.Start(new ProcessStartInfo("https://pawnio.eu/") { UseShellExecute = true })?.Dispose();
+
+    public static bool AutostartEnabled => Schtasks("/Query", "/TN", Task) == 0;
+
+    /// <summary>
+    /// Tâche planifiée plutôt que clé de registre : elle démarre en administrateur sans demande à chaque session.
+    /// Passe par un XML pour lever les limites par défaut (arrêt au bout de 72 h, refus sur batterie).
+    /// </summary>
+    public static bool SetAutostart(bool on)
+    {
+        if (!on) return Schtasks("/Delete", "/TN", Task, "/F") == 0;
+        var user = SecurityElement.Escape(WindowsIdentity.GetCurrent().Name);
+        var exe = SecurityElement.Escape(Environment.ProcessPath!);
+        var xml = $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+              <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+              <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>
+              <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--tray</Arguments></Exec></Actions>
+            </Task>
+            """;
+        var file = Path.GetTempFileName();
+        try { File.WriteAllText(file, xml, System.Text.Encoding.Unicode); return Schtasks("/Create", "/TN", Task, "/XML", file, "/F") == 0; }
+        finally { File.Delete(file); }
+    }
+
+    static int Schtasks(params string[] args)
+    {
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false, CreateNoWindow = true };
+        foreach (var a in args) info.ArgumentList.Add(a);
+        using var p = Process.Start(info)!;
+        return p.WaitForExit(8000) ? p.ExitCode : -1;
+    }
+}

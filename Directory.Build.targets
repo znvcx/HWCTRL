@@ -1,0 +1,6 @@
+<Project>
+  <!-- WebView2 référence aussi sa variante WPF, inutilisée ici et source d'avertissements. -->
+  <Target Name="RetirerWpf" AfterTargets="ResolvePackageAssets" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup><Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" /></ItemGroup>
+  </Target>
+</Project>

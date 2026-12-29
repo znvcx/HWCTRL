@@ -1,0 +1,156 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using HwCtrl.Core;
+using HwCtrl.Hardware;
+using HwCtrl.Lighting;
+
+namespace HwCtrl.App;
+
+/// <summary>Traduit les actions de l'interface en changements de configuration, et l'état en messages JSON.</summary>
+sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals)
+{
+    static readonly JsonSerializerOptions Json = ConfigStore.Json;
+    readonly System.Threading.Timer _save = new(_ =>
+    {
+        try { store.Save(config); } catch (Exception e) { Log.Write("Enregistrement impossible", e); }
+    });
+    bool? _autostart;
+
+    public string Page { get; private set; } = "overview";
+    public event Action? ConfigChanged;
+
+    public void Handle(string message)
+    {
+        var m = JsonNode.Parse(message)!.AsObject();
+        string Text(string k) => m[k]?.GetValue<string>() ?? "";
+        switch (Text("t"))
+        {
+            case "ready": break;
+            case "page": Page = Text("page"); return;
+            case "fan": PatchFan(Text("id"), m["patch"]!.AsObject()); break;
+            case "profile": SetProfile(Text("name")); return;
+            case "test": hardware.Fans.Test(Text("id"), DateTime.UtcNow); return;
+            case "light": PatchLight(m["patch"]!.AsObject()); break;
+            case "effect": SetEffect(Text("device"), m["effect"]); break;
+            case "zone": ResizeZone(Text("device"), m["zone"]!.GetValue<int>(), m["leds"]!.GetValue<int>()); break;
+            case "rescan": backend.Rescan(); return;
+            case "identify": light.Identify(Text("device"), m["zone"]!.GetValue<int>()); return;
+            case "rivals": if (m["on"]!.GetValue<bool>()) rivals.Restore(); else rivals.Disable(); return;
+            case "pawnio": SystemIntegration.OpenPawnIoPage(); return;
+            case "closeToTray": lock (config.Sync) config.CloseToTray = m["on"]!.GetValue<bool>(); break;
+            case "autostart": SystemIntegration.SetAutostart(m["on"]!.GetValue<bool>()); _autostart = null; break;
+            default: return;
+        }
+        Changed();
+    }
+
+    void Changed() { _save.Change(600, Timeout.Infinite); ConfigChanged?.Invoke(); }
+
+    public void SetProfile(string name)
+    {
+        var gpu = hardware.Last.Fans.Where(f => f.IsGpu).Select(f => f.Id).ToHashSet();
+        lock (config.Sync) FanProfiles.Apply(name, config, gpu.Contains);
+        Changed();
+    }
+
+    public void ToggleLight()
+    {
+        bool on; lock (config.Sync) on = config.Light.On;
+        PatchLight(new JsonObject { ["on"] = !on });
+        Changed();
+    }
+
+    void PatchFan(string id, JsonObject patch)
+    {
+        lock (config.Sync)
+        {
+            if (!config.Fans.TryGetValue(id, out var current)) return;
+            var next = Merge(current, patch);
+            next.Sanitize();
+            config.Fans[id] = next;
+            // Renommer n'est pas un réglage de vitesse : le profil actif reste actif.
+            if (patch.Any(p => p.Key is not "name" and not "pump")) FanProfiles.MarkCustom(config);
+        }
+    }
+
+    void PatchLight(JsonObject patch)
+    {
+        lock (config.Sync)
+        {
+            var l = config.Light;
+            if (patch["on"] is { } on) l.On = on.GetValue<bool>();
+            if (patch["brightness"] is { } b) l.Brightness = Math.Clamp(b.GetValue<double>(), 0, 100);
+        }
+        Touch();
+    }
+
+    void SetEffect(string device, JsonNode? effect)
+    {
+        lock (config.Sync)
+        {
+            var l = config.Light;
+            if (effect is null) l.Overrides.Remove(device);
+            else
+            {
+                var fx = effect.Deserialize<EffectConfig>(Json)!;
+                fx.Sanitize();
+                if (device == "") l.Effect = fx; else l.Overrides[device] = fx;
+                l.On = true;
+            }
+        }
+        Touch();
+    }
+
+    void Touch()
+    {
+        bool first;
+        lock (config.Sync) { first = !config.Light.Touched; config.Light.Touched = true; }
+        if (first) backend.TakeOver();
+    }
+
+    void ResizeZone(string key, int zone, int leds)
+    {
+        var d = backend.Devices.FirstOrDefault(x => x.Key == key);
+        var z = d?.Zones.FirstOrDefault(x => x.Index == zone);
+        if (d is null || z is null || !z.Resizable) return;
+        leds = Math.Clamp(leds, z.Min, z.Max);
+        lock (config.Sync) config.Light.ZoneSizes[$"{key}|{zone}"] = leds;
+        Task.Run(() => backend.Resize(d, z, leds));
+    }
+
+    static T Merge<T>(T current, JsonObject patch)
+    {
+        var node = JsonSerializer.SerializeToNode(current, Json)!.AsObject();
+        foreach (var (k, v) in patch) node[k] = v?.DeepClone();
+        return node.Deserialize<T>(Json)!;
+    }
+
+    public string ConfigMessage()
+    {
+        _autostart ??= SystemIntegration.AutostartEnabled;
+        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart, pawnio = SystemIntegration.PawnIoInstalled }, Json);
+    }
+
+    public string DevicesMessage() => JsonSerializer.Serialize(new { t = "devices", state = backend.State, devices = backend.Devices }, Json);
+
+    public string RivalsMessage()
+    {
+        int suspended; lock (config.Sync) suspended = config.Light.Suspended.Count;
+        return JsonSerializer.Serialize(new { t = "rivals", list = rivals.Active, busy = rivals.Busy, suspended }, Json);
+    }
+
+    /// <summary>À appeler quand la configuration a été modifiée ailleurs que par l'interface.</summary>
+    public void Persist() => _save.Change(0, Timeout.Infinite);
+
+    public string TickMessage(Snapshot s) => JsonSerializer.Serialize(new
+    {
+        t = "tick", s.Board, s.Cpu, s.Gpu, s.Ram, s.Temps, hardware.Fans.Critical, hardware.Error,
+        fans = s.Fans.Select(f => new { f.Id, f.Name, f.Device, f.Rpm, f.Duty, f.IsGpu, testing = hardware.Fans.IsTesting(f.Id), faulty = hardware.Fans.IsFaulty(f.Id) }),
+    }, Json);
+
+    public string LedMessage()
+    {
+        EffectConfig fx; lock (config.Sync) fx = config.Light.Effect;
+        return JsonSerializer.Serialize(new { t = "leds", devices = light.Current(), previews = Page == "light" ? light.Previews(fx) : null }, Json);
+    }
+}

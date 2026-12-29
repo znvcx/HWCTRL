@@ -1,0 +1,128 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Security.Principal;
+using HwCtrl.Core;
+using HwCtrl.Hardware;
+using HwCtrl.Lighting;
+
+namespace HwCtrl.App;
+
+static class Program
+{
+    static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HWCTRL");
+
+    public static readonly string EnginePath = Path.Combine(AppContext.BaseDirectory, "engine", "OpenRGB", "OpenRGB.exe");
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        var options = Options.Parse(args);
+        var data = options.DataDirectory ?? Data;
+        Log.Init(data);
+        if (options.WatchPid is { } pid) return Watchdog.Run(pid, data);
+
+        ApplicationConfiguration.Initialize();
+        // L'accès aux sondes et aux ventilateurs exige les droits administrateur.
+        if (!options.Demo && !options.NoElevate && !IsAdmin()) return Elevate(args);
+
+        if (options.Check is { } report) return Diagnostic.Run(report, data);
+
+        using var mutex = new Mutex(true, options.Demo ? "HWCTRL.Demo" : "HWCTRL.Main", out var first);
+        using var wake = new EventWaitHandle(false, EventResetMode.AutoReset, options.Demo ? "HWCTRL.Demo.Show" : "HWCTRL.Main.Show");
+        if (!first) { wake.Set(); return 0; }
+
+        var store = new ConfigStore(data);
+        var config = store.Load();
+        using var hardware = new HardwareLoop(options.Demo ? new DemoSource() : new LhmSource(data), config);
+        using ILightBackend backend = options.Demo ? new DemoBackend()
+            : new OpenRgbBackend(EnginePath, Path.Combine(data, "openrgb"), config);
+        using var rivals = new Rivals(config, options.Demo);
+        using var light = new LightEngine(backend, config, () => hardware.Last);
+
+        // En cas de plantage, les ventilateurs repassent sous le contrôle du BIOS avant tout le reste.
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => { Log.Write("Plantage", e.ExceptionObject as Exception); hardware.Dispose(); };
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => Log.Write("Erreur d'interface", e.Exception);
+
+        var running = Path.Combine(data, "running");
+        if (!options.Demo) { File.WriteAllText(running, Environment.ProcessId.ToString()); Watchdog.Launch(options.DataDirectory); }
+
+        hardware.Start(); backend.Start(); light.Start();
+        using (var form = new MainForm(store, config, hardware, backend, light, rivals, options, wake)) { rivals.Start(); Application.Run(form); }
+
+        hardware.Dispose();
+        try { store.Save(config); File.Delete(running); } catch (IOException e) { Log.Write("Fermeture", e); }
+        return 0;
+    }
+
+    static bool IsAdmin()
+    {
+        using var id = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    static int Elevate(string[] args)
+    {
+        try
+        {
+            var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
+            foreach (var a in args) info.ArgumentList.Add(a);
+            Process.Start(info);
+            return 0;
+        }
+        catch (Win32Exception)
+        {
+            MessageBox.Show("HWCTRL a besoin des droits administrateur pour lire les températures et régler les ventilateurs.\n\nRelancez-le et répondez « Oui » à la demande de Windows.",
+                "HWCTRL", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return 1;
+        }
+    }
+}
+
+sealed record Options(bool Demo, bool NoElevate, bool Tray, int? WatchPid, string? DataDirectory, string? Shots, string? Check)
+{
+    public static Options Parse(string[] a)
+    {
+        string? After(string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
+        return new(a.Contains("--demo"), a.Contains("--no-elevate"), a.Contains("--tray"),
+            int.TryParse(After("--watch"), out var pid) ? pid : null, After("--data"), After("--shots"), After("--check"));
+    }
+}
+
+/// <summary>
+/// Second processus minuscule. Si le programme disparaît sans avoir rendu les ventilateurs au BIOS
+/// (processus tué, plantage natif), il le relance pour qu'ils ne restent pas figés à une vitesse trop basse.
+/// </summary>
+static class Watchdog
+{
+    public static void Launch(string? data)
+    {
+        try
+        {
+            var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "--watch", Environment.ProcessId.ToString() } };
+            if (data is not null) { info.ArgumentList.Add("--data"); info.ArgumentList.Add(data); }
+            Process.Start(info)?.Dispose();
+        }
+        catch (Exception e) { Log.Write("Surveillance non lancée", e); }
+    }
+
+    public static int Run(int pid, string data)
+    {
+        try { using var p = Process.GetProcessById(pid); p.WaitForExit(); } catch (ArgumentException) { }
+        Thread.Sleep(1500);
+        var running = Path.Combine(data, "running");
+        if (!File.Exists(running) || File.ReadAllText(running) != pid.ToString()) return 0;
+
+        // Trois relances au plus en dix minutes : au-delà, le problème ne se réglera pas tout seul.
+        var history = Path.Combine(data, "restarts");
+        var recent = (File.Exists(history) ? File.ReadAllLines(history) : [])
+            .Where(l => long.TryParse(l, out var t) && DateTime.UtcNow - new DateTime(t) < TimeSpan.FromMinutes(10)).ToList();
+        if (recent.Count >= 3) { Log.Write("Trop d'arrêts inattendus, relance abandonnée"); return 1; }
+        File.WriteAllLines(history, recent.Append(DateTime.UtcNow.Ticks.ToString()));
+        Log.Write("Arrêt inattendu, relance");
+        var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, ArgumentList = { "--tray" } };
+        if (data != Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HWCTRL")) { info.ArgumentList.Add("--data"); info.ArgumentList.Add(data); }
+        Process.Start(info)?.Dispose();
+        return 0;
+    }
+}

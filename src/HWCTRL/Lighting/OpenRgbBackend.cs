@@ -1,0 +1,189 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using HwCtrl.Core;
+using OpenRGB.NET;
+using Color = OpenRGB.NET.Color;
+
+namespace HwCtrl.Lighting;
+
+/// <summary>
+/// Pilote les LED via OpenRGB, lancé sans fenêtre et accessible uniquement depuis cette machine.
+/// Un fil de surveillance le relance s'il s'arrête.
+/// </summary>
+public sealed class OpenRgbBackend(string enginePath, string configDirectory, AppConfig config) : ILightBackend
+{
+    /// <summary>Longueur supposée d'une prise adressable : la carte mère ne peut pas savoir ce qui y est branché.</summary>
+    const int DefaultHeaderLeds = 60;
+
+    readonly CancellationTokenSource _stop = new();
+    readonly object _gate = new();
+    readonly ChildProcesses _job = new();
+    readonly HashSet<string> _resized = [];
+    Process? _process;
+    OpenRgbClient? _client;
+    volatile bool _restart, _reload;
+
+    public BackendState State { get; private set; } = BackendState.Starting;
+    public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
+    public event Action? Changed;
+
+    public void Start() => new Thread(Supervise) { IsBackground = true, Name = "Lumière" }.Start();
+    public void Rescan() => _restart = true;
+
+    void Supervise()
+    {
+        if (!File.Exists(enginePath)) { Log.Write($"Moteur RGB introuvable : {enginePath}"); Set(BackendState.Missing, []); return; }
+        var failures = 0;
+        while (!_stop.IsCancellationRequested)
+        {
+            try
+            {
+                Set(BackendState.Starting, []);
+                Launch();
+                var since = Stopwatch.StartNew();
+                Watch();
+                failures = since.Elapsed.TotalMinutes > 5 || _restart ? 0 : failures + 1;
+            }
+            catch (Exception e) { failures++; Log.Write("Moteur RGB", e); }
+            _restart = false;
+            Close();
+            if (_stop.IsCancellationRequested) return;
+            if (failures >= 5)
+            {
+                Set(BackendState.Failed, []);
+                while (!_restart && !_stop.IsCancellationRequested) Thread.Sleep(300);
+                failures = 0;
+            }
+            else if (failures > 0) _stop.Token.WaitHandle.WaitOne(2000);
+        }
+    }
+
+    void Launch()
+    {
+        Directory.CreateDirectory(configDirectory);
+        var port = FreePort();
+        var info = new ProcessStartInfo(enginePath)
+        {
+            WorkingDirectory = Path.GetDirectoryName(enginePath)!, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+            ArgumentList = { "--config", configDirectory, "--noautoconnect", "--server", "--server-host", "127.0.0.1", "--server-port", port.ToString() },
+        };
+        _process = Process.Start(info)!;
+        _job.Add(_process);
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (true)
+        {
+            _stop.Token.ThrowIfCancellationRequested();
+            if (_process.HasExited) throw new InvalidOperationException($"Le moteur RGB s'est arrêté (code {_process.ExitCode})");
+            OpenRgbClient? c = null;
+            try
+            {
+                c = new OpenRgbClient("127.0.0.1", port, "HWCTRL", false, 3000);
+                c.Connect();
+                c.DeviceListUpdated += (_, _) => _reload = true;
+                lock (_gate) _client = c;
+                return;
+            }
+            catch (Exception) when (DateTime.UtcNow < deadline) { c?.Dispose(); Thread.Sleep(300); }
+        }
+    }
+
+    void Watch()
+    {
+        _reload = true;
+        lock (_resized) _resized.Clear();
+        var count = 0; var stableSince = DateTime.UtcNow; var lastPoll = DateTime.MinValue;
+        while (!_stop.IsCancellationRequested && !_restart)
+        {
+            if (_process is null || _process.HasExited) throw new InvalidOperationException("Le moteur RGB s'est arrêté");
+            if (DateTime.UtcNow - lastPoll > TimeSpan.FromSeconds(State == BackendState.Ready ? 5 : 1))
+            {
+                lastPoll = DateTime.UtcNow;
+                int n; lock (_gate) n = _client!.GetControllerCount();
+                if (n != count) { count = n; stableSince = DateTime.UtcNow; _reload = true; }
+            }
+            if (_reload) { Thread.Sleep(250); _reload = false; Load(); }
+            // La détection matérielle s'étale sur quelques secondes ; on attend que la liste se stabilise.
+            else if (State == BackendState.Starting && DateTime.UtcNow - stableSince > TimeSpan.FromSeconds(count > 0 ? 5 : 12)) Set(BackendState.Ready, Devices);
+            Thread.Sleep(150);
+        }
+    }
+
+    void Load()
+    {
+        var list = new List<LightDevice>();
+        lock (_gate)
+        {
+            var seen = new Dictionary<string, int>();
+            foreach (var d in _client!.GetAllControllerData())
+            {
+                var key = $"{d.Type}|{d.Name}";
+                seen[key] = seen.GetValueOrDefault(key) + 1;
+                if (seen[key] > 1) key += "#" + seen[key];
+                // Uniquement les modes temps réel : les autres peuvent user la mémoire du composant à chaque écriture.
+                var live = d.Modes.Any(m => m.Name is "Direct" or "Custom");
+                var device = new LightDevice(d.Index, key, d.Name, d.Type.ToString(), live,
+                    [.. d.Zones.Select(z => new LightZone(z.Index, z.Name.Replace("Addressable RGB Header", "Prise ARGB"), (int)z.LedCount, (int)z.LedsMin, (int)z.LedsMax))]);
+                list.Add(device);
+                if (live && ShouldDrive()) _client.SetCustomMode(d.Index);
+                if (live) foreach (var z in device.Zones.Where(z => z.Resizable)) ApplySize(device, z);
+            }
+        }
+        Set(State, list);
+    }
+
+    bool ShouldDrive() { lock (config.Sync) return config.Light.Touched; }
+
+    void ApplySize(LightDevice d, LightZone z)
+    {
+        var key = $"{d.Key}|{z.Index}";
+        int? saved; lock (config.Sync) saved = config.Light.ZoneSizes.TryGetValue(key, out var v) ? v : null;
+        var wanted = Math.Clamp(saved ?? (z.Leds == 0 ? DefaultHeaderLeds : z.Leds), z.Min, z.Max);
+        lock (_resized) if (wanted == z.Leds || !_resized.Add(key)) return;
+        _client!.ResizeZone(d.Index, z.Index, wanted);
+        _reload = true;
+    }
+
+    public void Resize(LightDevice d, LightZone z, int leds)
+    {
+        lock (_gate)
+            try { _client?.ResizeZone(d.Index, z.Index, Math.Clamp(leds, z.Min, z.Max)); _reload = true; }
+            catch (Exception e) { Log.Write("Redimensionnement de zone", e); }
+    }
+
+    public void Push(LightDevice d, ReadOnlySpan<Rgb> leds)
+    {
+        if (!d.Live || leds.Length == 0) return;
+        var colors = new Color[leds.Length];
+        for (var i = 0; i < leds.Length; i++) colors[i] = new Color(leds[i].R, leds[i].G, leds[i].B);
+        lock (_gate) _client?.UpdateLeds(d.Index, colors);
+    }
+
+    public void TakeOver()
+    {
+        lock (_gate)
+            try { foreach (var d in Devices.Where(d => d.Live)) _client?.SetCustomMode(d.Index); }
+            catch (Exception e) { Log.Write("Passage en mode direct", e); }
+    }
+
+    public void Hold(LightDevice d) { if (d.Live) lock (_gate) _client?.SetCustomMode(d.Index); }
+
+    void Set(BackendState state, IReadOnlyList<LightDevice> devices) { State = state; Devices = devices; Changed?.Invoke(); }
+
+    void Close()
+    {
+        lock (_gate) { try { _client?.Dispose(); } catch (Exception) { } _client = null; }
+        try { if (_process is { HasExited: false }) { _process.Kill(); _process.WaitForExit(2000); } } catch (Exception) { }
+        _process?.Dispose(); _process = null;
+    }
+
+    static int FreePort()
+    {
+        using var l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+
+    public void Dispose() { _stop.Cancel(); Close(); _job.Dispose(); }
+}

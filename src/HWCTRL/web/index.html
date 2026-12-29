@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
+<title>HWCTRL</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="blades" viewBox="-50 -50 100 100">
+    <g id="b"><path id="blade" d="M-5 -10C-11 -21 -9 -33 3 -42A42 42 0 0 1 23 -35C13 -28 8 -20 6 -9Z"/></g>
+    <use href="#blade" transform="rotate(51.43)"/><use href="#blade" transform="rotate(102.86)"/><use href="#blade" transform="rotate(154.29)"/>
+    <use href="#blade" transform="rotate(205.71)"/><use href="#blade" transform="rotate(257.14)"/><use href="#blade" transform="rotate(308.57)"/>
+  </symbol>
+</svg>
+<nav id="nav" aria-label="Pages"></nav>
+<main id="main" tabindex="-1"></main>
+<div id="alert" role="alert" hidden></div>
+<script src="ui.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
