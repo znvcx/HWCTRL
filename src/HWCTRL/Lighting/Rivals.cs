@@ -147,9 +147,11 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe")) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in args) info.ArgumentList.Add(a);
         using var p = Process.Start(info)!;
-        var ok = p.WaitForExit(10000) && p.ExitCode == 0;
+        var exited = p.WaitForExit(10000);
+        if (!exited) try { p.Kill(); } catch { }
+        var ok = exited && p.ExitCode == 0;
         // 1062 : le service était déjà arrêté.
-        if (!ok && !(p.HasExited && p.ExitCode == 1062)) Log.Write($"sc {string.Join(' ', args)} : code {(p.HasExited ? p.ExitCode : -1)}");
+        if (!ok && !(exited && p.ExitCode == 1062)) Log.Write($"sc {string.Join(' ', args)} : {(exited ? $"code {p.ExitCode}" : "délai d'attente dépassé (10 s)")}");
         return ok;
     }
 
