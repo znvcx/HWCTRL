@@ -25,6 +25,7 @@ public sealed class FanConfig
 
     public void Sanitize()
     {
+        if (!Enum.IsDefined(Mode)) Mode = FanMode.Auto;
         Fixed = Limit(Fixed, 0, 100, 50);
         Min = Limit(Min, 0, 100, 20);
         Points = [.. (Points ?? []).Where(p => double.IsFinite(p.X) && double.IsFinite(p.Y))
@@ -88,6 +89,7 @@ public sealed class AppConfig
     {
         Fans ??= []; Light ??= new(); Light.Overrides ??= []; Light.ZoneSizes ??= []; Light.Suspended ??= []; Light.Effect ??= new();
         foreach (var f in Fans.Values.Concat(CustomFans?.Values.AsEnumerable() ?? [])) f.Sanitize();
+        if (!Hardware.FanProfiles.Exists(Profile)) Hardware.FanProfiles.Apply("auto", this, _ => false);
         foreach (var e in Light.Overrides.Values.Append(Light.Effect)) e.Sanitize();
         Light.Brightness = FanConfig.Limit(Light.Brightness, 0, 100, 100);
         foreach (var k in Light.ZoneSizes.Keys.ToList()) Light.ZoneSizes[k] = Math.Clamp(Light.ZoneSizes[k], 0, 500);

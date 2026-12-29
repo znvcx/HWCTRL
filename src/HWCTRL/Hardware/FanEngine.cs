@@ -133,7 +133,7 @@ public static class FanProfiles
         ["performance"] = [new(30, 45), new(50, 65), new(65, 85), new(78, 100)],
     };
 
-    public static bool Exists(string name) => name is "auto" or "custom" || Curves.ContainsKey(name);
+    public static bool Exists(string? name) => name is "auto" or "custom" || (name is not null && Curves.ContainsKey(name));
 
     public static void ApplyTo(string profile, FanConfig c, bool isGpu)
     {

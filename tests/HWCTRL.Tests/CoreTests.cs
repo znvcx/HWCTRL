@@ -214,15 +214,28 @@ public class ConfigTests
 
     [Theory]
     [InlineData("{ cassé")] [InlineData("null")] [InlineData("{\"light\":null,\"fans\":null}")]
-    [InlineData("{\"fans\":{\"a\":{\"points\":[],\"min\":-5,\"fixed\":900}},\"light\":{\"effect\":{\"kind\":\"inconnu\",\"colors\":[\"zz\"]}}}")]
+    [InlineData("{\"profile\":null}")] [InlineData("{\"profile\":\"inconnu\"}")]
+    [InlineData("{\"fans\":{\"a\":{\"mode\":99,\"points\":[],\"min\":-5,\"fixed\":900}},\"light\":{\"effect\":{\"kind\":\"inconnu\",\"colors\":[\"zz\"]}}}")]
     public void Damaged_file_falls_back_to_safe_values(string text)
     {
         var dir = Temp();
         File.WriteAllText(Path.Combine(dir, "config.json"), text);
         var c = new ConfigStore(dir).Load();
-        Assert.All(c.Fans.Values, f => { Assert.True(f.Points.Count >= 2); Assert.InRange(f.Fixed, 0, 100); Assert.InRange(f.Min, 0, 100); });
+        Assert.True(FanProfiles.Exists(c.Profile));
+        Assert.All(c.Fans.Values, f => { Assert.True(Enum.IsDefined(f.Mode)); Assert.True(f.Points.Count >= 2); Assert.InRange(f.Fixed, 0, 100); Assert.InRange(f.Min, 0, 100); });
         Assert.Contains(c.Light.Effect.Kind, Effects.Kinds);
         Assert.NotEmpty(c.Light.Effect.Colors);
+    }
+
+    [Fact]
+    public void Invalid_profile_resets_non_pump_fans_to_auto()
+    {
+        var dir = Temp();
+        File.WriteAllText(Path.Combine(dir, "config.json"), "{\"profile\":\"inconnu\",\"fans\":{\"a\":{\"mode\":\"fixed\",\"fixed\":60},\"p\":{\"mode\":\"fixed\",\"fixed\":80,\"pump\":true}}}");
+        var c = new ConfigStore(dir).Load();
+        Assert.Equal("auto", c.Profile);
+        Assert.Equal(FanMode.Auto, c.Fans["a"].Mode);
+        Assert.Equal(FanMode.Fixed, c.Fans["p"].Mode);
     }
 }
 
