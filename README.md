@@ -29,6 +29,10 @@ Au premier lancement, rien n'est modifié : les ventilateurs restent sous le con
 
 Rien n'est propre à une machine : tout est détecté au démarrage. Les courbes visent « la carte graphique » ou « le processeur », pas un modèle précis. La prise en charge dépend de [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (ventilateurs) et d'[OpenRGB](https://openrgb.org/devices.html) (LED). Certains PC portables verrouillent leurs ventilateurs.
 
+## Températures dans une autre application
+
+Tant qu'il est ouvert, HWCTRL donne la température du processeur et de la carte graphique aux programmes du PC, comme la barre de [Hodag](https://github.com/znvcx/hodag) : `http://127.0.0.1:8734/Sensor?action=Get&id=cpu.temp` (ou `gpu.temp`). Lecture seule, inaccessible depuis le réseau.
+
 ## Développer
 
     .\build.ps1                          # dist\HWCTRL et dist\HWCTRL.zip

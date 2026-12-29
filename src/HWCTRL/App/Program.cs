@@ -38,6 +38,7 @@ static class Program
             : new OpenRgbBackend(EnginePath, Path.Combine(data, "openrgb"), config);
         using var rivals = new Rivals(config, options.Demo);
         using var light = new LightEngine(backend, config, () => hardware.Last);
+        using var temperatures = new TemperatureServer(() => hardware.Last, options.Demo ? TemperatureServer.DemoPort : TemperatureServer.Port);
 
         // En cas de plantage, les ventilateurs repassent sous le contrôle du BIOS avant tout le reste.
         AppDomain.CurrentDomain.UnhandledException += (_, e) => { Log.Write("Plantage", e.ExceptionObject as Exception); hardware.Dispose(); };
@@ -47,7 +48,7 @@ static class Program
         var running = Path.Combine(data, "running");
         if (!options.Demo) { File.WriteAllText(running, Environment.ProcessId.ToString()); Watchdog.Launch(options.DataDirectory); }
 
-        hardware.Start(); backend.Start(); light.Start();
+        hardware.Start(); backend.Start(); light.Start(); temperatures.Start();
         using (var form = new MainForm(store, config, hardware, backend, light, rivals, options, wake)) { rivals.Start(); Application.Run(form); }
 
         hardware.Dispose();

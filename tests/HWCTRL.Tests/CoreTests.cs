@@ -1,3 +1,4 @@
+using HwCtrl.App;
 using HwCtrl.Core;
 using HwCtrl.Hardware;
 using HwCtrl.Lighting;
@@ -361,5 +362,28 @@ public class LightEngineTests
         backend.Start();
         backend.Dispose();
         backend.Dispose();
+    }
+}
+
+public class TemperatureServerTests
+{
+    static readonly Snapshot Snap = new("", new("cpu", 54.26, 10, null, null), null, null, [], []);
+
+    [Fact]
+    public async Task Gives_temperatures_and_nothing_else()
+    {
+        const int port = 18734;
+        using var server = new TemperatureServer(() => Snap, port);
+        server.Start();
+        using var http = new HttpClient { BaseAddress = new($"http://127.0.0.1:{port}") };
+        async Task<string> Ask(string id) => await (await http.PostAsync($"/Sensor?action=Get&id={id}", new StringContent(""))).Content.ReadAsStringAsync();
+
+        using var cpu = System.Text.Json.JsonDocument.Parse(await Ask("cpu.temp"));
+        Assert.Equal("ok", cpu.RootElement.GetProperty("result").GetString());
+        Assert.Equal(54.3, cpu.RootElement.GetProperty("value").GetDouble());
+        Assert.Contains("fail", await Ask("gpu.temp"));
+        Assert.Contains("fail", await Ask("cpu.load"));
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/Sensor?action=Set&id=cpu.temp&value=1")).StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, (await http.GetAsync("/")).StatusCode);
     }
 }
