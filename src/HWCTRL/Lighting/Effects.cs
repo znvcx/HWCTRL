@@ -44,7 +44,8 @@ public static class Effects
     {
         var n = leds.Length;
         if (n == 0) return;
-        var palette = new Rgb[Math.Max(1, fx.Colors.Count)];
+        var count = Math.Max(1, fx.Colors.Count);
+        Span<Rgb> palette = count <= 8 ? stackalloc Rgb[count] : new Rgb[count];
         for (var i = 0; i < fx.Colors.Count; i++) Rgb.TryParse(fx.Colors[i], out palette[i]);
         // 0 -> un tour en 20 s environ ; 100 -> un tour en 1 s.
         var t = time * 0.05 * Math.Pow(20, fx.Speed / 100);
@@ -80,14 +81,14 @@ public static class Effects
 
     static double Frac(double x) => x - Math.Floor(x);
 
-    static Rgb Blend(Rgb[] p, double u)
+    static Rgb Blend(ReadOnlySpan<Rgb> p, double u)
     {
         var x = u * (p.Length - 1);
         var i = Math.Min((int)x, p.Length - 1);
         return Rgb.Lerp(p[i], p[Math.Min(i + 1, p.Length - 1)], x - i);
     }
 
-    static Rgb Loop(Rgb[] p, double u)
+    static Rgb Loop(ReadOnlySpan<Rgb> p, double u)
     {
         // Le petit décalage absorbe l'erreur d'arrondi quand u vise exactement une couleur.
         var x = Frac(u + 1e-9) * p.Length;
@@ -95,7 +96,7 @@ public static class Effects
         return Rgb.Lerp(p[i], p[(i + 1) % p.Length], x - Math.Floor(x));
     }
 
-    static Rgb Gauge(Rgb[] p, double u, int n, double level)
+    static Rgb Gauge(ReadOnlySpan<Rgb> p, double u, int n, double level)
     {
         // La dernière LED s'allume progressivement, sinon une barre de 4 LED saute par paliers de 25 %.
         var lit = n == 1 ? Math.Max(0.05, level) : Math.Clamp((level - (u - 0.5 / n)) * n, 0, 1);
@@ -110,7 +111,7 @@ public static class Effects
         return new((byte)Math.Clamp(255 * heat * 1.3, 0, 255), (byte)Math.Clamp(150 * (heat - 0.3) * 1.5, 0, 255), (byte)Math.Clamp(60 * (heat - 0.85) * 3, 0, 255));
     }
 
-    static Rgb Star(Rgb[] p, int i, double time, double speed)
+    static Rgb Star(ReadOnlySpan<Rgb> p, int i, double time, double speed)
     {
         var x = time * (0.15 + speed / 100) + Hash(i, 7);
         var life = Math.Floor(x);

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 using HwCtrl.Core;
 using HwCtrl.Hardware;
 
@@ -69,7 +68,12 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
             }
             if (!touched || !d.Live || backend.State != BackendState.Ready) continue;
 
-            var flat = frame[d.Key].SelectMany(z => z).ToArray();
+            var deviceZones = frame[d.Key];
+            var total = 0;
+            foreach (var z in deviceZones) total += z.Length;
+            var flat = new Rgb[total];
+            var offset = 0;
+            foreach (var z in deviceZones) { z.CopyTo(flat, offset); offset += z.Length; }
             var last = _sent.GetValueOrDefault(d.Key);
             // Chaque valeur écrite dans une barrette coûte 10 ms : jusqu'à 0,4 s pour une image entière.
             // Moins d'images et des teintes arrondies, donc moins de valeurs changées, suivent mieux l'effet.
@@ -108,9 +112,10 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
         var s = readings();
         var leds = new Rgb[20];
         var result = new Dictionary<string, string>();
+        var fx = new EffectConfig { Colors = current.Colors, Speed = current.Speed, Reverse = current.Reverse };
         foreach (var kind in Effects.Kinds)
         {
-            var fx = new EffectConfig { Kind = kind, Colors = current.Colors, Speed = current.Speed, Reverse = current.Reverse };
+            fx.Kind = kind;
             var reading = kind == "load" ? s.Resolve("cpu.load") : s.Resolve("max.temp");
             Effects.Render(fx, _clock.Elapsed.TotalSeconds, reading, leds);
             result[kind] = Hex(leds);
@@ -118,12 +123,18 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
         return result;
     }
 
-    static string Hex(Rgb[] leds)
+    static string Hex(Rgb[] leds) => string.Create(leds.Length * 6, leds, static (span, src) =>
     {
-        var b = new StringBuilder(leds.Length * 6);
-        foreach (var c in leds) b.Append(c.R.ToString("x2")).Append(c.G.ToString("x2")).Append(c.B.ToString("x2"));
-        return b.ToString();
-    }
+        const string digits = "0123456789abcdef";
+        for (var i = 0; i < src.Length; i++)
+        {
+            var c = src[i];
+            var o = i * 6;
+            span[o] = digits[c.R >> 4]; span[o + 1] = digits[c.R & 0xF];
+            span[o + 2] = digits[c.G >> 4]; span[o + 3] = digits[c.G & 0xF];
+            span[o + 4] = digits[c.B >> 4]; span[o + 5] = digits[c.B & 0xF];
+        }
+    });
 
     public void Dispose() => _stop.Cancel();
 }
