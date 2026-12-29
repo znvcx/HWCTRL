@@ -207,12 +207,14 @@ function light() {
   if (!driven.length) return [head, S.state === 'starting' ? h('p', { class: 'muted' }, 'Recherche des appareils lumineux…') : h('div', { class: 'row' }, h('p', { class: 'muted' }, 'Aucun appareil RGB compatible détecté.'), h('button', { class: 'btn', onclick: () => send({ t: 'rescan' }) }, 'Chercher à nouveau'))];
 
   if (!driven.some(d => d.key === S.target)) S.target = '';
-  const own = l.overrides[S.target], fx = S.target && own ? own : l.effect, uses = EFFECTS[fx.kind];
+  const own = l.overrides[S.target];
+  let fx = S.target && own ? own : l.effect;
+  const uses = EFFECTS[fx.kind];
   const apply = (patch, redraw) => {
-    const next = { ...fx, ...patch };
-    if (S.target) l.overrides[S.target] = next; else l.effect = next;
-    Object.assign(fx, patch); l.on = true;
-    const device = S.target; later('fx' + device, () => ({ t: 'effect', device, effect: next }));
+    fx = { ...fx, ...patch };
+    if (S.target) l.overrides[S.target] = fx; else l.effect = fx;
+    l.on = true;
+    const device = S.target; later('fx' + device, () => ({ t: 'effect', device, effect: fx }));
     if (redraw) render();
   };
   const stage = driven.flatMap(d => d.zones.filter(z => z.leds > 0).map(z => ({ d, z, i: d.zones.indexOf(z), canvas: h('canvas') })));
