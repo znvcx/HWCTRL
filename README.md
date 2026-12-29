@@ -32,7 +32,7 @@ Rien n'est propre à une machine : tout est détecté au démarrage. Les courbes
 ## Développer
 
     .\build.ps1                          # dist\HWCTRL et dist\HWCTRL.zip
-    dotnet test tests\HWCTRL.Tests
+    dotnet test tests\HWCTRL.Tests       # ou %LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe si le SDK n'est pas dans le PATH
     HWCTRL.exe --demo                    # machine simulée, sans droits administrateur
     HWCTRL.exe --check rapport.txt       # teste les commandes sur le matériel réel
 

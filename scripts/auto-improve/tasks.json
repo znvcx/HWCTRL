@@ -2,109 +2,109 @@
   {
     "id": "secu-entrees",
     "area": "sécurité",
-    "title": "Validation des entrées et injections",
+    "title": "Validation des entrées, IPC WebView2 et commandes",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Repère les points d'entrée (routes, formulaires, paramètres d'URL, lecture de fichiers, appels de commandes) : vérifie la validation des données, l'absence d'injection (SQL, commande, HTML), de traversée de chemin et de secret écrit en dur."
+    "focus": "Repère les points d'entrée (messages JSON de Bridge.cs, arguments CLI dans Program.cs, lecture de configuration Config.cs, XML/tâches planifiées dans SystemIntegration.cs, appels sc.exe dans Rivals.cs, UI src/HWCTRL/web/*) : vérifie la validation/bornage des données, l'absence d'injection de commande, d'échappement XML manquant, d'injection HTML/DOM (pas de innerHTML/eval) et de secret écrit en dur."
   },
   {
     "id": "secu-acces",
     "area": "sécurité",
-    "title": "Authentification, droits et données sensibles",
+    "title": "Droits Windows, isolation WebView2 et données sensibles",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Vérifie que chaque action protégée contrôle bien l'utilisateur et ses droits, que les données personnelles ne fuient pas (journaux, réponses d'API, messages d'erreur) et que les jetons ou mots de passe sont traités correctement."
+    "focus": "Vérifie l'élévation UAC/admin (Program.cs), le chargement des DLL et exécutables système depuis Environment.SystemDirectory (AmdFan.cs, Rivals.cs, SystemIntegration.cs), l'isolation WebView2 (MainForm.cs : DenyCors, navigation restreinte à https://hwctrl.local/, DevTools hors débogueur), l'écoute OpenRGB sur 127.0.0.1 et l'absence de fuite de données sensibles dans les journaux et diagnostics."
   },
   {
     "id": "secu-dependances",
     "area": "sécurité",
-    "title": "Dépendances, secrets et configuration",
+    "title": "Dépendances, OpenRGB et configuration",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Vérifie les fichiers de dépendances, configurations (.env.example, CORS, cookies, en-têtes HTTP) et l'absence de secrets, jetons ou clés codés en dur dans le dépôt."
+    "focus": "Vérifie HWCTRL.csproj et les paquets NuGet vulnérables, le téléchargement HTTPS et le contrôle SHA-256 d'OpenRGB dans build.ps1, la CSP dans src/HWCTRL/web/index.html et l'absence de secrets ou clés codés en dur dans le dépôt."
   },
   {
     "id": "bugs-logique",
     "area": "bugs",
-    "title": "Erreurs de logique et cas limites",
+    "title": "Erreurs de logique, courbes et cas limites",
     "scope": "fix",
-    "focus": "Cherche les erreurs de logique : conditions inversées, décalages d'un, valeurs nulles ou vides non gérées, dates et fuseaux horaires, arrondis, comparaisons de types."
+    "focus": "Cherche les erreurs de logique : régulation et courbes de ventilateurs (FanEngine.cs, HardwareLoop.cs), détection pompe à 100 %, hystérésis et sécurités thermiques (95 °C / 85 °C), effets lumineux et surcharges par appareil (Effects.cs, LightEngine.cs, src/HWCTRL/web/app.js), valeurs nulles/vides et arrondis."
   },
   {
     "id": "bugs-erreurs",
     "area": "bugs",
-    "title": "Gestion des erreurs et de l'asynchrone",
+    "title": "Gestion des erreurs, concurrence et ressources",
     "scope": "fix",
-    "focus": "Cherche les erreurs avalées sans trace, les promesses non attendues, les ressources jamais libérées (fichiers, connexions, minuteurs) et les messages d'erreur inutilisables pour l'utilisateur."
+    "focus": "Cherche les erreurs avalées sans trace, les exceptions cross-thread UI/boucle matérielle, les processus enfants orphelins (ChildProcesses.cs, OpenRgbBackend.cs), les ressources/IDisposable/minuteurs jamais libérés et les messages d'erreur peu clairs pour l'utilisateur."
   },
   {
     "id": "perf",
     "area": "performance",
-    "title": "Lenteurs évitables",
+    "title": "Réactivité et empreinte en arrière-plan",
     "scope": "fix",
-    "focus": "Cherche un travail répété inutilement : requêtes en boucle, calculs refaits à chaque rendu, fichiers relus, absence de pagination sur une liste qui grandit. Ne corrige que ce qui a un effet mesurable."
+    "focus": "Cherche un travail répété inutilement : fréquence de sondage matériel, allocations dans les boucles de rendu RGB/canvas, messages IPC Bridge.cs redondants, relectures de config ou blocages du thread UI quand la fenêtre est réduite. Ne corrige que ce qui a un effet mesurable."
   },
   {
     "id": "interface",
     "area": "interface",
     "title": "Accessibilité et clarté de l'interface",
     "scope": "fix",
-    "focus": "S'il y a une interface : vérifie les libellés des champs et boutons, la navigation au clavier, le contraste, les textes alternatifs et les messages vides ou d'erreur. Sinon, ne modifie rien."
+    "focus": "Vérifie src/HWCTRL/web/{index.html,app.js,ui.js,style.css} : libellés des champs et boutons, navigation au clavier et focus, contraste, états vides (aucun appareil RGB ou sonde compatible), messages d'erreur et de confirmation."
   },
   {
     "id": "ux-parcours-utilisateur",
     "area": "interface",
     "title": "Évaluation du parcours utilisateur",
     "scope": "report",
-    "focus": "Mets-toi dans la peau d'un vrai utilisateur (débutant et habitué) et parcours de bout en bout les principaux scénarios de l'application dans le code (vues, composants, routes, modales, formulaires, états et transitions). Repère les points bloquants et impasses (absence de bouton retour ou d'annulation, écran bloqué sans issue après une erreur ou une liste vide, action impossible à défaire, redirection perdue, étape manquante ou dépendance circulaire entre écrans), ainsi que les frictions d'interface (hiérarchie confuse, retours visuels absents, libellés ambigus, trop d'étapes pour une tâche courante, état perdu au changement de vue). Si le projet n'a pas d'interface utilisateur ni de parcours interactif, ne consigne rien. Pour chaque problème vérifié dans le code, consigne le scénario utilisateur, l'endroit exact (fichier:ligne), l'impact concret et la correction recommandée."
+    "focus": "Mets-toi dans la peau d'un vrai utilisateur (débutant et habitué) et parcours de bout en bout les scénarios clés dans le code (premier lancement, pilote PawnIO absent, mode --demo, gestion des ventilateurs/courbes, page Lumière et désactivation/réactivation des concurrents, zone de notification, fermeture/redémarrage). Repère les points bloquants, impasses et frictions d'interface. Pour chaque problème vérifié, consigne le scénario, fichier:ligne, l'impact et la correction recommandée."
   },
   {
     "id": "tests",
     "area": "tests",
     "title": "Un test sur une fonction importante",
     "scope": "fix",
-    "focus": "Choisis une fonction importante et peu testée (calcul, validation, transformation de données) et ajoute un test ciblé avec l'outil de test déjà en place. N'introduis pas de nouvel outil de test."
+    "focus": "Choisis une fonction importante et peu testée (courbes/sécurité thermique dans FanEngine.cs, validation dans Config.cs, effets dans Effects.cs, détection de concurrents dans Rivals.cs) et ajoute un test xUnit ciblé dans tests/HWCTRL.Tests/. N'introduis pas de nouvel outil de test. Sur cette machine, utilise %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe test tests\\HWCTRL.Tests."
   },
   {
     "id": "qualite",
     "area": "qualité",
     "title": "Code mort et duplications",
     "scope": "fix",
-    "focus": "Cherche du code jamais appelé, des variables inutilisées ou un bloc copié-collé à plusieurs endroits. Vérifie par une recherche dans tout le projet avant de supprimer quoi que ce soit."
+    "focus": "Cherche du code jamais appelé, des variables inutilisées ou un bloc copié-collé dans src/HWCTRL/ (C# et JS). Vérifie par une recherche dans tout le projet avant de supprimer quoi que ce soit."
   },
   {
     "id": "donnees-etats",
     "area": "données",
-    "title": "Persistance et intégrité des données",
+    "title": "Persistance, reprise et sûreté matérielle",
     "scope": "fix",
-    "focus": "Vérifie les lectures/écritures de fichiers, requêtes en base de données, validations avant sauvegarde, écritures atomiques/verrous et cohérence des états en cas d'interruption."
+    "focus": "Vérifie la lecture/écriture de configuration dans %APPDATA%\\HWCTRL (Config.cs : validation, écriture atomique, fichier corrompu) ainsi que le retour des ventilateurs au BIOS en cas d'erreur répétée, sonde muette, mise en veille, fermeture ou crash."
   },
   {
     "id": "observabilite",
     "area": "qualité",
     "title": "Journaux et diagnostic des pannes",
     "scope": "fix",
-    "focus": "Vérifie que les erreurs critiques sont journalisées avec un contexte utile (sans fuite de secrets), que les appels réseau ou processus externes ont des délais d'attente et des messages d'erreur actionnables."
+    "focus": "Vérifie que les erreurs critiques (matériel, OpenRGB, tâches planifiées, Bridge.cs) sont journalisées via Log.cs et diagnostiquées dans Diagnostic.cs (--check) avec un contexte utile sans fuite de données sensibles, et que les appels de processus externes ont des délais d'attente et messages actionnables."
   },
   {
     "id": "docs",
     "area": "documentation",
-    "title": "Documentation à jour",
+    "title": "Documentation et portabilité à jour",
     "scope": "fix",
-    "focus": "Compare le README et les commentaires importants au code réel : commandes d'installation, variables d'environnement, scripts, comportements décrits. Corrige ce qui est faux ou obsolète."
+    "focus": "Compare README.md et LICENCES.md au code réel : build.ps1, commande de test, options --demo et --check, structure de src/HWCTRL/, prérequis PawnIO et comportement des sécurités thermiques. Corrige ce qui est faux ou obsolète."
   },
   {
     "id": "audit-architecture",
     "area": "méta",
     "title": "Audit d'architecture",
     "scope": "report",
-    "focus": "Parcours l'architecture du projet et consigne les problèmes structurels (couplages, responsabilités mélangées, risques de régression) qui mériteraient un chantier dédié."
+    "focus": "Parcours l'architecture du projet (Core, Hardware, Lighting, App, web) et consigne les problèmes structurels (couplages, responsabilités mélangées, risques de régression, cycle de vie des processus/matériel) qui mériteraient un chantier dédié."
   },
   {
     "id": "meta-auto-improve",
     "area": "méta",
     "title": "Couverture et auto-amélioration du catalogue",
     "scope": "report",
-    "focus": "Compare scripts/auto-improve/tasks.json et scripts/auto-improve/config.json à l'arborescence réelle du projet (git ls-files) et aux commits récents (git log -n 20) : liste systématiquement les dossiers, modules, routes ou fichiers importants non couverts par aucun sous-agent, ainsi que les axes manquants. Consigne 1 à 3 propositions concrètes dans les constats."
+    "focus": "Compare scripts/auto-improve/tasks.json et scripts/auto-improve/config.json à l'arborescence réelle du projet (git ls-files) et aux commits récents (git log -n 20) : liste systématiquement les dossiers, modules ou fichiers importants non couverts par aucun sous-agent, ainsi que les axes manquants. Consigne 1 à 3 propositions concrètes dans les constats."
   }
 ]
