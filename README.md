@@ -1,16 +1,37 @@
 # HWCTRL
 
-Ventilateurs, lumières et températures d'un PC Windows, dans une seule fenêtre.
+**Ton PC silencieux quand il se repose, frais quand il travaille, et à tes couleurs.** HWCTRL règle les ventilateurs, les lumières et surveille les températures d'un PC Windows, dans une seule fenêtre, quelle que soit la marque des composants.
+
+![La vue d'ensemble : températures en direct, profils, ventilateurs qui tournent et bande lumineuse](docs/ensemble.webp)
+
+*Captures faites en mode démonstration.*
+
+## Ce qu'il fait
+
+- **Le silence en un clic.** Quatre profils prêts à l'emploi : Auto, Silence, Équilibré et Performance. Le profil Perso garde tes propres réglages.
+- **Des courbes que tu dessines à la souris.** Chaque ventilateur suit le processeur, la carte graphique ou le plus chaud des deux. « Repérer » t'aide à savoir lequel tu règles.
+- **Toutes les lumières ensemble.** Carte mère, mémoire, bandes LED, souris : dix effets, de l'arc-en-ciel au feu, dont deux qui réagissent à la température et à la charge.
+- **Les programmes en conflit, repérés.** AURA, FURY CTRL ou l'éclairage dynamique de Windows se disputent tes LED ? HWCTRL les signale et les désactive si tu veux. Tu peux les réactiver ensuite.
+- **Ta sécurité d'abord.** En cas de surchauffe, tout passe à fond. Au moindre problème, la carte mère reprend la main.
+
+| Une courbe par ventilateur | Dix effets lumineux |
+| --- | --- |
+| ![La courbe d'un ventilateur, avec le point de fonctionnement actuel](docs/ventilation.webp) | ![Les appareils lumineux et le choix des effets](docs/lumiere.webp) |
 
 ## Installer
 
-1. Décompresser `HWCTRL.zip` dans un dossier définitif, par exemple `C:\Program Files\HWCTRL`.
-2. Installer le pilote [PawnIO](https://pawnio.eu) s'il est absent (le programme le signale).
-3. Lancer `HWCTRL.exe` et accepter la demande d'administrateur, nécessaire pour accéder au matériel.
+Il n'y a pas encore de version prête à télécharger : le programme se fabrique avec le [SDK .NET 10](https://dotnet.microsoft.com/download).
+
+1. Récupérer le code et lancer `.\build.ps1`. Il crée `dist\HWCTRL`, prêt à l'emploi, et `dist\HWCTRL.zip`, à partager.
+2. Placer ce dossier à un endroit définitif, par exemple `C:\Program Files\HWCTRL`.
+3. Installer le pilote [PawnIO](https://pawnio.eu) s'il est absent (le programme le signale).
+4. Lancer `HWCTRL.exe` et accepter la demande d'administrateur, nécessaire pour accéder au matériel.
 
 Windows peut afficher un avertissement SmartScreen : le programme n'est pas signé.
 
 Au premier lancement, rien n'est modifié : les ventilateurs restent sous le contrôle du BIOS et les LED gardent leur couleur tant que rien n'est choisi.
+
+Juste pour voir : `HWCTRL.exe --demo` ouvre une machine simulée, sans toucher au matériel ni demander de droits.
 
 ## Sécurités
 
