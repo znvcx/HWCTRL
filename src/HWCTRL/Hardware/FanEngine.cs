@@ -66,8 +66,11 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
         lock (config.Sync)
         {
             var hottest = s.Resolve("max.temp");
+            var wasCritical = Critical;
             if (hottest >= CriticalTemp) Critical = true;
             else if (hottest is null || hottest < CriticalRelease) Critical = false;
+            if (wasCritical && !Critical)
+                foreach (var r in _regulators.Values) r.Reset();
 
             foreach (var fan in s.Fans)
             {

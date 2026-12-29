@@ -86,6 +86,17 @@ public class FanTests
     }
 
     [Fact]
+    public void Exiting_critical_resets_regulator_and_ramps_down_from_full_speed()
+    {
+        var (src, cfg) = (new FakeSource(), new AppConfig());
+        cfg.Fans["a"] = new() { Mode = FanMode.Fixed, Fixed = 20 };
+        var e = new FanEngine(src, cfg);
+        e.Tick(Snap(50, 50, Fan(duty: 30)), 1, Now); Assert.Equal(26, src.Duties["a"]);
+        e.Tick(Snap(96, 50, Fan(duty: 100)), 1, Now); Assert.Equal(100, src.Duties["a"]);
+        e.Tick(Snap(80, 50, Fan(duty: 100)), 1, Now); Assert.Equal(96, src.Duties["a"]);
+    }
+
+    [Fact]
     public void Pump_is_detected_protected_and_skipped_by_profiles()
     {
         var (src, cfg) = (new FakeSource(), new AppConfig());

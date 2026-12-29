@@ -20,7 +20,7 @@ const usedFans = () => (S.tick?.fans ?? []).filter(isUsed);
 
 const queue = new Map(); // Regroupe les envois pendant qu'on fait glisser un curseur.
 function later(key, message) {
-  if (!queue.has(key)) setTimeout(() => { const m = queue.get(key); queue.delete(key); send(m()); }, 60);
+  if (!queue.has(key)) setTimeout(() => { const m = queue.get(key); if (!m) return; queue.delete(key); send(m()); }, 60);
   queue.set(key, message);
 }
 function patchFan(id, patch, redraw) {
@@ -254,7 +254,7 @@ function light() {
     h('section', { class: 'stage', 'aria-label': 'Aperçu en direct' }, stage.map(s => h('div', {}, h('span', { class: 'small' }, s.d.zones.length > 1 ? s.z.name : s.d.name), s.canvas,
       h('button', { class: 'btn', 'data-key': `identify-${s.d.key}-${s.z.index}`, disabled: !l.on, title: 'Fait clignoter cette partie en blanc pendant 6 secondes', 'aria-label': `Repérer ${s.d.zones.length > 1 ? s.z.name : s.d.name}`, onclick: () => send({ t: 'identify', device: s.d.key, zone: s.z.index }) }, 'Repérer')))),
     driven.length > 1 && h('div', { class: 'row' }, segmented('Appareil', [['', 'Tous les appareils'], ...driven.map(d => [d.key, TYPES[d.type] ?? d.name])], S.target, k => { S.target = k; render(); }),
-      S.target && (own ? h('button', { class: 'btn', 'data-key': 'fx-common', onclick: () => { delete l.overrides[S.target]; send({ t: 'effect', device: S.target, effect: null }); render(); } }, 'Suivre l’effet commun') : h('span', { class: 'muted small' }, 'Suit l’effet commun. Choisissez-en un autre pour l’en détacher.'))),
+      S.target && (own ? h('button', { class: 'btn', 'data-key': 'fx-common', onclick: () => { queue.delete('fx' + S.target); delete l.overrides[S.target]; send({ t: 'effect', device: S.target, effect: null }); render(); } }, 'Suivre l’effet commun') : h('span', { class: 'muted small' }, 'Suit l’effet commun. Choisissez-en un autre pour l’en détacher.'))),
     h('section', { class: 'effects', 'aria-label': 'Effets' }, tiles.map(t => h('button', { class: 'effect', 'aria-pressed': String(l.on && fx.kind === t.kind), 'data-key': t.kind, onclick: () => {
       const want = t.kind === 'temperature' ? '.temp' : t.kind === 'load' ? '.load' : null;
       apply({ kind: t.kind, ...(want && !fx.source.endsWith(want) ? { source: 'cpu' + want } : {}) }, true);
