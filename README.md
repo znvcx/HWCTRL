@@ -20,12 +20,11 @@
 
 ## Installer
 
-Il n'y a pas encore de version prête à télécharger : le programme se fabrique avec le [SDK .NET 10](https://dotnet.microsoft.com/download).
+1. Télécharger `HWCTRL.zip` depuis la [dernière version](https://github.com/znvcx/HWCTRL/releases/latest) et le décompresser dans un dossier définitif, par exemple `C:\Program Files\HWCTRL`.
+2. Installer le pilote [PawnIO](https://pawnio.eu) s'il est absent (le programme le signale).
+3. Lancer `HWCTRL.exe` et accepter la demande d'administrateur, nécessaire pour accéder au matériel.
 
-1. Récupérer le code et lancer `.\build.ps1`. Il crée `dist\HWCTRL`, prêt à l'emploi, et `dist\HWCTRL.zip`, à partager.
-2. Placer ce dossier à un endroit définitif, par exemple `C:\Program Files\HWCTRL`.
-3. Installer le pilote [PawnIO](https://pawnio.eu) s'il est absent (le programme le signale).
-4. Lancer `HWCTRL.exe` et accepter la demande d'administrateur, nécessaire pour accéder au matériel.
+Rien d'autre à installer : tout est dans le dossier.
 
 Windows peut afficher un avertissement SmartScreen : le programme n'est pas signé.
 
