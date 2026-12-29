@@ -15,6 +15,7 @@ sealed partial class ChildProcesses : IDisposable
 
     public ChildProcesses()
     {
+        if (_job == 0) return;
         // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 octets en x64), LimitFlags à l'octet 16 = KILL_ON_JOB_CLOSE.
         var info = Marshal.AllocHGlobal(144);
         try
@@ -26,6 +27,6 @@ sealed partial class ChildProcesses : IDisposable
         finally { Marshal.FreeHGlobal(info); }
     }
 
-    public void Add(Process p) => AssignProcessToJobObject(_job, p.Handle);
-    public void Dispose() { if (_job != 0) CloseHandle(_job); _job = 0; }
+    public void Add(Process p) { var j = _job; if (j != 0) AssignProcessToJobObject(j, p.Handle); }
+    public void Dispose() { var j = Interlocked.Exchange(ref _job, 0); if (j != 0) CloseHandle(j); }
 }

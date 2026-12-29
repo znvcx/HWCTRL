@@ -269,4 +269,17 @@ public class LightEngineTests
     [Theory]
     [InlineData(0, 0)] [InlineData(3, 0)] [InlineData(61, 64)] [InlineData(252, 255)] [InlineData(255, 255)]
     public void Memory_colors_are_rounded(byte from, byte to) => Assert.Equal(new Rgb(to, to, to), LightEngine.Coarse(new(from, from, from)));
+
+    [Fact]
+    public void OpenRgbBackend_and_ChildProcesses_dispose_cleanly_and_idempotently()
+    {
+        using var job = new ChildProcesses();
+        job.Dispose();
+
+        var missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "OpenRGB.exe");
+        using var backend = new OpenRgbBackend(missing, Path.GetTempPath(), new AppConfig());
+        backend.Start();
+        backend.Dispose();
+        backend.Dispose();
+    }
 }

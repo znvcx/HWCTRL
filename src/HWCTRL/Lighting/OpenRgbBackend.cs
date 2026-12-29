@@ -18,17 +18,28 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
 
     readonly CancellationTokenSource _stop = new();
     readonly object _gate = new();
+    readonly object _procGate = new();
     readonly ChildProcesses _job = new();
     readonly HashSet<string> _resized = [];
+    Thread? _thread;
     Process? _process;
     OpenRgbClient? _client;
     volatile bool _restart, _reload;
+    int _disposed;
 
     public BackendState State { get; private set; } = BackendState.Starting;
     public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
     public event Action? Changed;
 
-    public void Start() => new Thread(Supervise) { IsBackground = true, Name = "Lumière" }.Start();
+    public void Start()
+    {
+        lock (_procGate)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _thread is not null) return;
+            _thread = new Thread(Supervise) { IsBackground = true, Name = "Lumière" };
+            _thread.Start();
+        }
+    }
     public void Rescan() => _restart = true;
 
     void Supervise()
@@ -68,14 +79,20 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
             WorkingDirectory = Path.GetDirectoryName(enginePath)!, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
             ArgumentList = { "--config", configDirectory, "--noautoconnect", "--server", "--server-host", "127.0.0.1", "--server-port", port.ToString() },
         };
-        _process = Process.Start(info)!;
-        _job.Add(_process);
+        Process proc;
+        lock (_procGate)
+        {
+            _stop.Token.ThrowIfCancellationRequested();
+            proc = Process.Start(info)!;
+            _process = proc;
+            _job.Add(proc);
+        }
 
         var deadline = DateTime.UtcNow.AddSeconds(20);
         while (true)
         {
             _stop.Token.ThrowIfCancellationRequested();
-            if (_process.HasExited) throw new InvalidOperationException($"Le moteur RGB s'est arrêté (code {_process.ExitCode})");
+            if (proc.HasExited) throw new InvalidOperationException($"Le moteur RGB s'est arrêté (code {proc.ExitCode})");
             OpenRgbClient? c = null;
             try
             {
@@ -173,9 +190,14 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
 
     void Close()
     {
+        Process? p;
+        lock (_procGate) { p = _process; _process = null; }
+        if (p is not null)
+        {
+            try { if (!p.HasExited) { p.Kill(); p.WaitForExit(2000); } } catch (Exception) { }
+            p.Dispose();
+        }
         lock (_gate) { try { _client?.Dispose(); } catch (Exception) { } _client = null; }
-        try { if (_process is { HasExited: false }) { _process.Kill(); _process.WaitForExit(2000); } } catch (Exception) { }
-        _process?.Dispose(); _process = null;
     }
 
     static int FreePort()
@@ -185,5 +207,13 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
         return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
-    public void Dispose() { _stop.Cancel(); Close(); _job.Dispose(); }
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _stop.Cancel();
+        Close();
+        var joined = _thread is null || _thread.Join(2000);
+        _job.Dispose();
+        if (joined) _stop.Dispose();
+    }
 }
