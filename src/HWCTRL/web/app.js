@@ -271,16 +271,17 @@ function light() {
 /* ---------- Matériel ---------- */
 function system() {
   const t = S.tick, parts = [['Processeur', t?.cpu?.name], ['Carte graphique', t?.gpu?.name], ['Carte mère', t?.board], ['Mémoire', t?.ram && `${Math.round(t.ram.totalGb)} Go`]].filter(p => p[1]);
-  const temps = h('tbody'), headers = S.devices.filter(d => d.live).flatMap(d => d.zones.filter(z => z.max > z.min).map(z => [d, z]));
+  const temps = h('tbody', {}, !t && h('tr', {}, h('td', { colspan: 3, class: 'muted' }, 'Détection du matériel…'))), headers = S.devices.filter(d => d.live).flatMap(d => d.zones.filter(z => z.max > z.min).map(z => [d, z]));
+  const noDevice = { starting: 'Recherche des appareils lumineux…', missing: 'Le moteur RGB est absent du dossier du programme (engine\\OpenRGB).', failed: 'Le moteur RGB a échoué à plusieurs reprises.' }[S.state] ?? 'Aucun appareil RGB compatible détecté.';
   live.push(() => temps.replaceChildren(...(S.tick.temps.length
     ? S.tick.temps.map(x => h('tr', {}, h('td', {}, x.name), h('td', { class: 'muted' }, x.device), h('td', { class: 'num' }, round(x.value) + ' °C')))
     : [h('tr', {}, h('td', { colspan: 3, class: 'muted' }, 'Aucune sonde de température compatible détectée.'))])));
   return [h('h1', {}, 'Matériel'),
     !S.pawnio && pawnioBanner(),
     h('div', { class: 'cols' },
-      h('section', { class: 'stack' }, h('h2', {}, 'Composants'), h('table', {}, h('tbody', {}, parts.map(([k, v]) => h('tr', {}, h('td', { class: 'muted' }, k), h('td', {}, v)))))),
+      h('section', { class: 'stack' }, h('h2', {}, 'Composants'), parts.length ? h('table', {}, h('tbody', {}, parts.map(([k, v]) => h('tr', {}, h('td', { class: 'muted' }, k), h('td', {}, v))))) : h('p', { class: 'muted' }, t ? 'Aucun composant détecté.' : 'Détection du matériel…')),
       h('section', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', {}, 'Appareils lumineux'), h('button', { class: 'btn', 'data-key': 'rescan', disabled: S.state === 'starting', onclick: () => send({ t: 'rescan' }) }, S.state === 'starting' ? 'Recherche…' : 'Chercher à nouveau')),
-        S.devices.length ? h('table', {}, h('tbody', {}, S.devices.map(d => h('tr', {}, h('td', {}, d.name), h('td', { class: 'muted' }, d.live ? `${d.zones.reduce((a, z) => a + z.leds, 0)} LED` : 'Non pilotable en direct'))))) : h('p', { class: 'muted' }, 'Aucun pour l’instant.')),
+        S.devices.length ? h('table', {}, h('tbody', {}, S.devices.map(d => h('tr', {}, h('td', {}, d.name), h('td', { class: 'muted' }, d.live ? `${d.zones.reduce((a, z) => a + z.leds, 0)} LED` : 'Non pilotable en direct'))))) : h('p', { class: 'muted' }, noDevice)),
       headers.length > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Longueur des prises ARGB'), h('p', { class: 'muted small' }, 'La carte mère ne sait pas combien de LED y sont branchées. Augmentez jusqu’à ce que la dernière s’allume.'),
         h('table', {}, h('tbody', {}, headers.map(([d, z]) => h('tr', {}, h('td', {}, z.name), h('td', {}, h('input', { class: 'count num', type: 'number', min: z.min, max: z.max, value: z.leds, 'aria-label': `Nombre de LED, ${z.name}`, 'data-key': d.key + z.index, onchange: e => send({ t: 'zone', device: d.key, zone: z.index, leds: Math.min(z.max, Math.max(z.min, Math.round(+e.target.value) || 0)) }) }))))))),
       S.rivals.suspended > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Programmes désactivés'), h('p', { class: 'muted small' }, 'HWCTRL a désactivé d’autres programmes d’éclairage pour garder la main sur les LED.'),
