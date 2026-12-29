@@ -127,6 +127,22 @@ public class FanTests
     }
 
     [Fact]
+    public void FansDiscovered_fires_only_when_new_fan_appears()
+    {
+        var (src, cfg) = (new FakeSource(), new AppConfig());
+        var e = new FanEngine(src, cfg);
+        var count = 0;
+        e.FansDiscovered += () => count++;
+
+        e.Tick(Snap(50, 50, Fan("a")), 1, Now);
+        e.Tick(Snap(50, 50, Fan("a")), 1, Now.AddSeconds(1));
+        Assert.Equal(1, count);
+
+        e.Tick(Snap(50, 50, Fan("a"), Fan("b")), 1, Now.AddSeconds(2));
+        Assert.Equal(2, count);
+    }
+
+    [Fact]
     public void Broken_fan_is_released_without_affecting_others()
     {
         var (src, cfg) = (new FakeSource { Broken = "a" }, new AppConfig { Profile = "balanced" });
@@ -236,6 +252,41 @@ public class ConfigTests
         Assert.Equal("auto", c.Profile);
         Assert.Equal(FanMode.Auto, c.Fans["a"].Mode);
         Assert.Equal(FanMode.Fixed, c.Fans["p"].Mode);
+    }
+
+    [Fact]
+    public async Task Concurrent_saves_do_not_collide()
+    {
+        var store = new ConfigStore(Temp());
+        var c = store.Load();
+        var tasks = Enumerable.Range(0, 16).Select(i => Task.Run(() =>
+        {
+            for (var j = 0; j < 20; j++)
+            {
+                lock (c.Sync) c.Light.Brightness = (i * 20 + j) % 100;
+                store.Save(c);
+            }
+        })).ToArray();
+        await Task.WhenAll(tasks);
+        Assert.InRange(store.Load().Light.Brightness, 0, 100);
+    }
+
+    [Fact]
+    public void Demo_rivals_populate_and_clear_suspended()
+    {
+        var cfg = new AppConfig();
+        using var rivals = new Rivals(cfg, demo: true);
+        var done = new ManualResetEventSlim();
+        rivals.Changed += () => { if (!rivals.Busy) done.Set(); };
+
+        rivals.Disable();
+        Assert.True(done.Wait(3000));
+        lock (cfg.Sync) Assert.NotEmpty(cfg.Light.Suspended);
+
+        done.Reset();
+        rivals.Restore();
+        Assert.True(done.Wait(3000));
+        lock (cfg.Sync) Assert.Empty(cfg.Light.Suspended);
     }
 }
 

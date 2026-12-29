@@ -7,17 +7,20 @@ using HwCtrl.Lighting;
 namespace HwCtrl.App;
 
 /// <summary>Traduit les actions de l'interface en changements de configuration, et l'état en messages JSON.</summary>
-sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals)
+sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals) : IDisposable
 {
     static readonly JsonSerializerOptions Json = ConfigStore.Json;
+    readonly object _saveGate = new();
     readonly System.Threading.Timer _save = new(_ =>
     {
         try { store.Save(config); } catch (Exception e) { Log.Write("Enregistrement impossible", e); }
     });
+    bool _disposed;
     bool? _autostart;
 
     public string Page { get; private set; } = "overview";
     public event Action? ConfigChanged;
+    public event Action? Ready;
 
     public void Handle(string message)
     {
@@ -25,7 +28,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
         string Text(string k) => m[k]?.GetValue<string>() ?? "";
         switch (Text("t"))
         {
-            case "ready": break;
+            case "ready": Ready?.Invoke(); return;
             case "page": Page = Text("page"); return;
             case "fan": PatchFan(Text("id"), m["patch"]!.AsObject()); break;
             case "profile": SetProfile(Text("name")); return;
@@ -44,7 +47,12 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
         Changed();
     }
 
-    void Changed() { _save.Change(600, Timeout.Infinite); ConfigChanged?.Invoke(); }
+    void Changed() { ScheduleSave(600); ConfigChanged?.Invoke(); }
+
+    void ScheduleSave(int dueTime)
+    {
+        lock (_saveGate) if (!_disposed) _save.Change(dueTime, Timeout.Infinite);
+    }
 
     public void SetProfile(string name)
     {
@@ -139,8 +147,10 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
         return JsonSerializer.Serialize(new { t = "rivals", list = rivals.Active, busy = rivals.Busy, suspended }, Json);
     }
 
+    public string CatalogMessage() => JsonSerializer.Serialize(Catalog.ToMessage(), Json);
+
     /// <summary>À appeler quand la configuration a été modifiée ailleurs que par l'interface.</summary>
-    public void Persist() => _save.Change(0, Timeout.Infinite);
+    public void Persist() => ScheduleSave(0);
 
     public string TickMessage(Snapshot s) => JsonSerializer.Serialize(new
     {
@@ -152,5 +162,15 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     {
         EffectConfig fx; lock (config.Sync) fx = config.Light.Effect;
         return JsonSerializer.Serialize(new { t = "leds", devices = light.Current(), previews = Page == "light" ? light.Previews(fx) : null }, Json);
+    }
+
+    public void Dispose()
+    {
+        lock (_saveGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _save.Dispose();
+        }
     }
 }

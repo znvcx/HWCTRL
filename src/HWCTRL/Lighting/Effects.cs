@@ -35,7 +35,7 @@ public readonly record struct Rgb(byte R, byte G, byte B)
 /// </summary>
 public static class Effects
 {
-    public static readonly string[] Kinds = ["static", "breathe", "cycle", "rainbow", "gradient", "comet", "fire", "stars", "temperature", "load"];
+    public static readonly string[] Kinds = Catalog.EffectKinds;
 
     static readonly (double At, Rgb Color)[] Heat =
         [(35, new(40, 120, 255)), (50, new(0, 220, 170)), (65, new(255, 190, 0)), (80, new(255, 60, 0)), (90, new(255, 0, 20))];

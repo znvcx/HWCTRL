@@ -1,16 +1,6 @@
 'use strict';
 const PAGES = { overview: 'Vue d’ensemble', fans: 'Ventilation', light: 'Lumière', system: 'Matériel' };
-const PROFILES = [['auto', 'Auto'], ['silent', 'Silence'], ['balanced', 'Équilibré'], ['performance', 'Performance'], ['custom', 'Perso']];
-const PROFILE_HINTS = {
-  auto: 'La carte mère gère seule la ventilation.', silent: 'Le moins de bruit possible, accélère si ça chauffe.',
-  balanced: 'Bon compromis pour tous les jours.', performance: 'Le plus frais possible, plus bruyant.', custom: 'Vos propres réglages.',
-};
-const SOURCES = [['max.temp', 'Le plus chaud, CPU ou GPU'], ['cpu.temp', 'Température CPU'], ['gpu.temp', 'Température GPU'], ['max.load', 'Charge la plus haute, CPU ou GPU'], ['cpu.load', 'Charge CPU'], ['gpu.load', 'Charge GPU']];
-const EFFECTS = {
-  static: ['Fixe', 'colors'], breathe: ['Respiration', 'colors', 'speed'], cycle: ['Cycle', 'speed'], rainbow: ['Arc-en-ciel', 'speed', 'dir'],
-  gradient: ['Dégradé', 'colors', 'speed', 'dir'], comet: ['Comète', 'colors', 'speed', 'dir'], fire: ['Feu', 'speed', 'dir'], stars: ['Étoiles', 'colors', 'speed'],
-  temperature: ['Température', 'temp'], load: ['Charge', 'colors', 'load', 'dir'],
-};
+let PROFILES = [], PROFILE_HINTS = {}, SOURCES = [], EFFECTS = {};
 const TYPES = { Motherboard: 'Carte mère', Dram: 'Mémoire', Gpu: 'Carte graphique', Cooler: 'Refroidissement', Ledstrip: 'Bande LED', Keyboard: 'Clavier', Mouse: 'Souris', Mousemat: 'Tapis', Headset: 'Casque' };
 
 const S = { config: null, autostart: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 } };
@@ -41,6 +31,10 @@ function patchFan(id, patch, redraw) {
   if (redraw) render();
 }
 
+const pawnioBanner = () => h('div', { class: 'note row between' },
+  h('span', {}, 'Il manque le pilote PawnIO. Sans lui, les ventilateurs de la carte mère, la température du processeur et la mémoire RGB restent inaccessibles. Installez-le puis relancez HWCTRL.'),
+  h('button', { class: 'btn', 'data-key': 'pawnio', onclick: () => send({ t: 'pawnio' }) }, 'Ouvrir pawnio.eu'));
+
 /* ---------- Vue d'ensemble ---------- */
 function overview() {
   const cpu = readout('cpu', 'Processeur'), gpu = readout('gpu', 'Carte graphique'), chart = history();
@@ -53,6 +47,7 @@ function overview() {
   onLeds = () => { const hex = Object.values(S.leds).flat().join(''); paintSmooth(strip, hex); paintSmooth(glow, hex); };
   const profile = S.config.profile;
   return [
+    !S.pawnio && pawnioBanner(),
     h('section', { class: 'climate', 'aria-label': 'Températures' }, chart, h('div', { class: 'readouts' }, cpu, gpu)),
     h('section', { class: 'row' }, segmented('Profil', PROFILES.map(([a, b]) => [a, b, a === 'custom' && !S.config.customFans]), profile, name => { S.config.profile = name; send({ t: 'profile', name }); render(); }), h('p', { class: 'muted' }, PROFILE_HINTS[profile])),
     items.length ? h('section', { class: 'rotors', 'aria-label': 'Ventilateurs' }, items) : h('p', { class: 'muted' }, S.tick ? 'Aucun ventilateur pilotable détecté.' : 'Détection du matériel…'),
@@ -142,7 +137,22 @@ function editor(f) {
     c.mode === 'fixed' && slider('Vitesse', Math.max(floor, c.fixed), Math.max(floor, c.min), 100, ' %', fixed => patchFan(f.id, { fixed })),
     c.mode === 'curve' && source, c.mode === 'curve' && curve(f, c),
     c.mode === 'curve' && h('p', { class: 'muted small' }, 'Faites glisser les points. Double-clic pour en ajouter ou en retirer un.'),
-    c.mode !== 'auto' && slider('Vitesse minimale', Math.max(floor, c.min), floor, 100, ' %', min => patchFan(f.id, { min })),
+    c.mode !== 'auto' && slider('Vitesse minimale', Math.max(floor, c.min), floor, 100, ' %', min => {
+      const clamped = Math.max(floor, min);
+      const raise = c.mode === 'fixed' && clamped > c.fixed;
+      patchFan(f.id, raise ? { min: clamped, fixed: clamped } : { min: clamped });
+      if (c.mode === 'fixed') {
+        const speedInput = main.querySelector('input[data-key="Vitesse"]');
+        if (speedInput) {
+          speedInput.min = String(clamped);
+          if (raise) {
+            speedInput.value = String(clamped);
+            const out = speedInput.nextElementSibling;
+            if (out) out.textContent = round(clamped) + ' %';
+          }
+        }
+      }
+    }),
     !f.isGpu && toggle('C’est une pompe de watercooling', 'Les profils n’y touchent pas et elle ne descend jamais sous 60 %.', c.pump, pump => patchFan(f.id, { pump }, true)));
 }
 
@@ -172,7 +182,22 @@ function curve(f, c) {
     const d = `M${X(x0)} ${Y(pts[0].y)}` + pts.map(p => `L${X(clamp(p.x, x0, x1))} ${Y(p.y)}`).join('') + `L${X(x1)} ${Y(pts.at(-1).y)}`;
     parts.push(h('path', { class: 'area', d: d + `L${X(x1)} ${Y(0)}L${X(x0)} ${Y(0)}Z` }), h('path', { class: 'line', d }), now);
     pts.forEach((p, i) => {
-      const grab = e => { e.preventDefault(); dragging = true; e.target.focus?.(); const m = ev => { const q = at(ev); move(i, q.x, q.y); }; const up = () => { removeEventListener('pointermove', m); dragging = false; if (stale) render(); }; addEventListener('pointermove', m); addEventListener('pointerup', up, { once: true }); };
+      const grab = e => {
+        e.preventDefault();
+        dragging = true;
+        e.target.focus?.();
+        const m = ev => { const q = at(ev); move(i, q.x, q.y); };
+        const up = () => {
+          removeEventListener('pointermove', m);
+          removeEventListener('pointerup', up);
+          removeEventListener('pointercancel', up);
+          dragging = false;
+          if (stale) render();
+        };
+        addEventListener('pointermove', m);
+        addEventListener('pointerup', up);
+        addEventListener('pointercancel', up);
+      };
       const remove = e => { e.stopPropagation(); if (pts.length > 2) { pts.splice(i, 1); draw(); save(); } };
       const key = e => { const s = e.shiftKey ? 5 : 1, k = { ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, s], ArrowDown: [0, -s] }[e.key]; if (k) { e.preventDefault(); move(i, p.x + k[0], p.y + k[1]); } else if (e.key === 'Delete') remove(e); };
       const pos = { cx: X(clamp(p.x, x0, x1)), cy: Y(p.y) };
@@ -247,9 +272,11 @@ function light() {
 function system() {
   const t = S.tick, parts = [['Processeur', t?.cpu?.name], ['Carte graphique', t?.gpu?.name], ['Carte mère', t?.board], ['Mémoire', t?.ram && `${Math.round(t.ram.totalGb)} Go`]].filter(p => p[1]);
   const temps = h('tbody'), headers = S.devices.filter(d => d.live).flatMap(d => d.zones.filter(z => z.max > z.min).map(z => [d, z]));
-  live.push(() => temps.replaceChildren(...S.tick.temps.map(x => h('tr', {}, h('td', {}, x.name), h('td', { class: 'muted' }, x.device), h('td', { class: 'num' }, round(x.value) + ' °C')))));
+  live.push(() => temps.replaceChildren(...(S.tick.temps.length
+    ? S.tick.temps.map(x => h('tr', {}, h('td', {}, x.name), h('td', { class: 'muted' }, x.device), h('td', { class: 'num' }, round(x.value) + ' °C')))
+    : [h('tr', {}, h('td', { colspan: 3, class: 'muted' }, 'Aucune sonde de température compatible détectée.'))])));
   return [h('h1', {}, 'Matériel'),
-    !S.pawnio && h('div', { class: 'note row between' }, h('span', {}, 'Il manque le pilote PawnIO. Sans lui, les ventilateurs de la carte mère, la température du processeur et la mémoire RGB restent inaccessibles. Installez-le puis relancez HWCTRL.'), h('button', { class: 'btn', 'data-key': 'pawnio', onclick: () => send({ t: 'pawnio' }) }, 'Ouvrir pawnio.eu')),
+    !S.pawnio && pawnioBanner(),
     h('div', { class: 'cols' },
       h('section', { class: 'stack' }, h('h2', {}, 'Composants'), h('table', {}, h('tbody', {}, parts.map(([k, v]) => h('tr', {}, h('td', { class: 'muted' }, k), h('td', {}, v)))))),
       h('section', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', {}, 'Appareils lumineux'), h('button', { class: 'btn', 'data-key': 'rescan', disabled: S.state === 'starting', onclick: () => send({ t: 'rescan' }) }, S.state === 'starting' ? 'Recherche…' : 'Chercher à nouveau')),
@@ -283,7 +310,13 @@ function render() {
 
 let shape = '';
 function receive(m) {
-  if (m.t === 'config') {
+  if (m.t === 'catalog') {
+    PROFILES = m.profiles.map(p => [p.id, p.label]);
+    PROFILE_HINTS = Object.fromEntries(m.profiles.map(p => [p.id, p.hint]));
+    SOURCES = m.sources;
+    EFFECTS = Object.fromEntries(m.effects.map(e => [e.id, [e.label, ...e.options]]));
+    render();
+  } else if (m.t === 'config') {
     // Une modification locale est encore en route : sa confirmation suivra.
     if (queue.size) return;
     const same = S.config && JSON.stringify([S.config, S.autostart, S.pawnio]) === JSON.stringify([m.config, m.autostart, m.pawnio]);

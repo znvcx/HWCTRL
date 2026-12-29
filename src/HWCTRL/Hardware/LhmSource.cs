@@ -16,14 +16,14 @@ public sealed class LhmSource(string stateDirectory) : IHardwareSource
         IsControllerEnabled = true, IsStorageEnabled = true, IsPsuEnabled = true,
     };
     readonly Dictionary<string, IControl> _controls = [];
-    AmdFan? _amd;
-    string? _amdId;
+    readonly Dictionary<string, AmdFan> _amdById = [];
+    IReadOnlyList<AmdFan> _amdFans = [];
     int _reads;
 
     public void Open()
     {
         _computer.Open();
-        if (_computer.Hardware.Any(h => h.HardwareType == HardwareType.GpuAmd)) _amd = AmdFan.TryOpen(stateDirectory);
+        if (_computer.Hardware.Any(h => h.HardwareType == HardwareType.GpuAmd)) _amdFans = AmdFan.TryOpenAll(stateDirectory);
     }
 
     public Snapshot Read()
@@ -40,21 +40,30 @@ public sealed class LhmSource(string stateDirectory) : IHardwareSource
 
         var fans = new List<FanReading>();
         var temps = new List<TempReading>();
-        lock (_controls) _controls.Clear();
-        foreach (var h in all)
+        var usedAmd = new HashSet<AmdFan>();
+        lock (_controls)
         {
-            var isGpu = Gpus.Contains(h.HardwareType);
-            foreach (var s in h.Sensors)
+            _controls.Clear();
+            _amdById.Clear();
+            foreach (var h in all)
             {
-                var id = s.Identifier.ToString();
-                if (s.SensorType == SensorType.Temperature && IsUsable(s))
-                    temps.Add(new(id, s.Name, h.Name, Math.Round(s.Value!.Value, 1)));
-                if (s.Control is null) continue;
-                var rpm = h.Sensors.FirstOrDefault(f => f.SensorType == SensorType.Fan && f.Index == s.Index)
-                    ?? h.Sensors.FirstOrDefault(f => f.SensorType == SensorType.Fan && f.Name == s.Name);
-                lock (_controls) _controls[id] = s.Control;
-                if (_amd is not null && _amdId is null && h.HardwareType == HardwareType.GpuAmd && h.Name.Trim() == _amd.GpuName.Trim()) _amdId = id;
-                fans.Add(new(id, isGpu ? "Carte graphique" : s.Name.Replace("Fan #", "Ventilateur "), h.Name, rpm?.Value, s.Value, isGpu));
+                var isGpu = Gpus.Contains(h.HardwareType);
+                foreach (var s in h.Sensors)
+                {
+                    var id = s.Identifier.ToString();
+                    if (s.SensorType == SensorType.Temperature && IsUsable(s))
+                        temps.Add(new(id, s.Name, h.Name, Math.Round(s.Value!.Value, 1)));
+                    if (s.Control is null) continue;
+                    var rpm = h.Sensors.FirstOrDefault(f => f.SensorType == SensorType.Fan && f.Index == s.Index)
+                        ?? h.Sensors.FirstOrDefault(f => f.SensorType == SensorType.Fan && f.Name == s.Name);
+                    _controls[id] = s.Control;
+                    if (h.HardwareType == HardwareType.GpuAmd && _amdFans.Count > 0)
+                    {
+                        var amd = _amdFans.FirstOrDefault(a => !usedAmd.Contains(a) && a.GpuName.Trim() == h.Name.Trim());
+                        if (amd is not null) { _amdById[id] = amd; usedAmd.Add(amd); }
+                    }
+                    fans.Add(new(id, isGpu ? "Carte graphique" : s.Name.Replace("Fan #", "Ventilateur "), h.Name, rpm?.Value, s.Value, isGpu));
+                }
             }
         }
 
@@ -96,16 +105,23 @@ public sealed class LhmSource(string stateDirectory) : IHardwareSource
 
     public void SetDuty(string fanId, double percent)
     {
-        if (fanId == _amdId) _amd!.Set(percent);
-        else Find(fanId)?.SetSoftware((float)Math.Round(percent));
+        AmdFan? amd; IControl? ctrl;
+        lock (_controls) { _amdById.TryGetValue(fanId, out amd); _controls.TryGetValue(fanId, out ctrl); }
+        if (amd is not null) amd.Set(percent);
+        else ctrl?.SetSoftware((float)Math.Round(percent));
     }
 
     public void Release(string fanId)
     {
-        if (fanId == _amdId) _amd!.Restore();
-        else Find(fanId)?.SetDefault();
+        AmdFan? amd; IControl? ctrl;
+        lock (_controls) { _amdById.TryGetValue(fanId, out amd); _controls.TryGetValue(fanId, out ctrl); }
+        if (amd is not null) amd.Restore();
+        else ctrl?.SetDefault();
     }
 
-    IControl? Find(string id) { lock (_controls) return _controls.GetValueOrDefault(id); }
-    public void Dispose() { _amd?.Dispose(); _computer.Close(); }
+    public void Dispose()
+    {
+        foreach (var amd in _amdFans) amd.Dispose();
+        _computer.Close();
+    }
 }

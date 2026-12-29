@@ -17,7 +17,7 @@ static class Program
     static int Main(string[] args)
     {
         var options = Options.Parse(args);
-        var data = options.DataDirectory ?? Data;
+        var data = options.DataDirectory ?? (options.Demo ? Path.Combine(Data, "demo") : Data);
         Log.Init(data);
         if (options.WatchPid is { } pid) return Watchdog.Run(pid, data);
 

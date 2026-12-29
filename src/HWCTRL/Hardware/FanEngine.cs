@@ -53,6 +53,7 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
     readonly Dictionary<string, int> _failures = [];
 
     public bool Critical { get; private set; }
+    public event Action? FansDiscovered;
 
     public void Test(string id, DateTime now) { lock (config.Sync) _tests[id] = now.AddSeconds(6); }
     /// <summary>Refuse les commandes : laissé à son pilote jusqu'au prochain démarrage.</summary>
@@ -61,6 +62,7 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
 
     public void Tick(Snapshot s, double dt, DateTime now)
     {
+        var discovered = false;
         lock (config.Sync)
         {
             var hottest = s.Resolve("max.temp");
@@ -69,7 +71,8 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
 
             foreach (var fan in s.Fans)
             {
-                var c = Discover(fan);
+                var c = Discover(fan, out var isNew);
+                if (isNew) discovered = true;
                 if (_tests.TryGetValue(fan.Id, out var until) && now >= until) { _tests.Remove(fan.Id); Regulator(fan.Id).Reset(); }
 
                 double? duty;
@@ -92,12 +95,14 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
                 }
             }
         }
+        if (discovered) FansDiscovered?.Invoke();
     }
 
-    FanConfig Discover(FanReading fan)
+    FanConfig Discover(FanReading fan, out bool isNew)
     {
         if (!config.Fans.TryGetValue(fan.Id, out var c))
         {
+            isNew = true;
             // Un canal bloqué à fond par le BIOS alimente presque toujours une pompe.
             config.Fans[fan.Id] = c = new FanConfig
             {
@@ -106,6 +111,7 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
             };
             FanProfiles.ApplyTo(config.Profile, c, fan.IsGpu);
         }
+        else isNew = false;
         if (fan.Rpm > 0) c.Seen = true;
         return c;
     }

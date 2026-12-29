@@ -52,8 +52,8 @@ public sealed class EffectConfig
 
     public void Sanitize()
     {
-        if (!Lighting.Effects.Kinds.Contains(Kind)) Kind = "rainbow";
-        Colors = [.. (Colors ?? []).Where(c => Lighting.Rgb.TryParse(c, out _)).Take(5)];
+        if (!Catalog.HasEffect(Kind)) Kind = "rainbow";
+        Colors = [.. (Colors ?? []).Where(Catalog.IsHexColor).Take(5)];
         if (Colors.Count == 0) Colors = new EffectConfig().Colors;
         Speed = FanConfig.Limit(Speed, 0, 100, 40);
         if (string.IsNullOrWhiteSpace(Source)) Source = "cpu.temp";
@@ -89,7 +89,11 @@ public sealed class AppConfig
     {
         Fans ??= []; Light ??= new(); Light.Overrides ??= []; Light.ZoneSizes ??= []; Light.Suspended ??= []; Light.Effect ??= new();
         foreach (var f in Fans.Values.Concat(CustomFans?.Values.AsEnumerable() ?? [])) f.Sanitize();
-        if (!Hardware.FanProfiles.Exists(Profile)) Hardware.FanProfiles.Apply("auto", this, _ => false);
+        if (!Catalog.HasProfile(Profile))
+        {
+            foreach (var f in Fans.Values) if (!f.Pump) f.Mode = FanMode.Auto;
+            Profile = "auto";
+        }
         foreach (var e in Light.Overrides.Values.Append(Light.Effect)) e.Sanitize();
         Light.Brightness = FanConfig.Limit(Light.Brightness, 0, 100, 100);
         foreach (var k in Light.ZoneSizes.Keys.ToList()) Light.ZoneSizes[k] = Math.Clamp(Light.ZoneSizes[k], 0, 500);
@@ -129,12 +133,17 @@ public sealed class ConfigStore(string directory)
         }
     }
 
+    readonly object _saveLock = new();
+
     public void Save(AppConfig config)
     {
         string text;
         lock (config.Sync) text = JsonSerializer.Serialize(config, Pretty);
         var tmp = FilePath + ".tmp";
-        File.WriteAllText(tmp, text);
-        File.Move(tmp, FilePath, true);
+        lock (_saveLock)
+        {
+            File.WriteAllText(tmp, text);
+            File.Move(tmp, FilePath, true);
+        }
     }
 }

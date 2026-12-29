@@ -20,6 +20,7 @@ sealed partial class MainForm : Form
     readonly Bridge _bridge;
     readonly RegisteredWaitHandle _wake;
     readonly Dictionary<string, ToolStripMenuItem> _profiles = [];
+    Task? _initWebTask;
     bool _quit, _ready, _startHidden;
 
     public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Options options, WaitHandle wake)
@@ -39,8 +40,10 @@ sealed partial class MainForm : Form
         BuildTray();
 
         hardware.Updated += OnTick;
+        hardware.Fans.FansDiscovered += OnFansDiscovered;
         backend.Changed += OnDevices;
         _bridge.ConfigChanged += SendConfig;
+        _bridge.Ready += OnReady;
         rivals.Changed += () => { _bridge.Persist(); Post(() => Send(_bridge.RivalsMessage())); };
         rivals.Cleared += backend.Rescan;
         _leds.Tick += (_, _) => { if (Shown_()) Send(_bridge.LedMessage()); };
@@ -56,10 +59,10 @@ sealed partial class MainForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add("Ouvrir HWCTRL", null, (_, _) => Restore());
         menu.Items.Add(new ToolStripSeparator());
-        foreach (var (id, name) in new[] { ("auto", "Auto (BIOS)"), ("silent", "Silence"), ("balanced", "Équilibré"), ("performance", "Performance"), ("custom", "Perso") })
+        foreach (var p in Catalog.Profiles)
         {
-            _profiles[id] = new ToolStripMenuItem(name, null, (_, _) => _bridge.SetProfile(id));
-            menu.Items.Add(_profiles[id]);
+            _profiles[p.Id] = new ToolStripMenuItem(p.TrayLabel, null, (_, _) => _bridge.SetProfile(p.Id));
+            menu.Items.Add(_profiles[p.Id]);
         }
         menu.Items.Add(new ToolStripSeparator());
         var lights = new ToolStripMenuItem("Lumière", null, (_, _) => _bridge.ToggleLight());
@@ -80,40 +83,45 @@ sealed partial class MainForm : Form
         _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Restore(); };
     }
 
-    async Task InitWeb()
+    Task InitWeb() => _initWebTask ??= InitWebAsync();
+
+    async Task InitWebAsync()
     {
         if (_web.CoreWebView2 is not null) return;
         try
         {
-            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HWCTRL", _options.Demo ? "webview-demo" : "webview");
-            await _web.EnsureCoreWebView2Async(await CoreWebView2Environment.CreateAsync(null, data));
-        }
-        catch (WebView2RuntimeNotFoundException)
-        {
-            MessageBox.Show("Il manque un composant Windows, « WebView2 Runtime ».\n\nInstallez-le depuis le site de Microsoft puis relancez HWCTRL.", "HWCTRL");
-            _quit = true; Close(); return;
-        }
-        var core = _web.CoreWebView2!;
-        core.SetVirtualHostNameToFolderMapping(Host, Path.Combine(AppContext.BaseDirectory, "web"), CoreWebView2HostResourceAccessKind.DenyCors);
-        core.Settings.AreDefaultContextMenusEnabled = core.Settings.IsStatusBarEnabled = core.Settings.IsZoomControlEnabled = false;
-        core.Settings.AreDevToolsEnabled = System.Diagnostics.Debugger.IsAttached;
-        // Le programme tourne en administrateur : la fenêtre n'affiche que ses propres pages.
-        core.NavigationStarting += (_, e) => e.Cancel = !e.Uri.StartsWith($"https://{Host}/", StringComparison.Ordinal);
-        core.NewWindowRequested += (_, e) => e.Handled = true;
-        core.ProcessFailed += (_, e) => { Log.Write($"Affichage interrompu : {e.ProcessFailedKind}"); if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) Post(core.Reload); };
-        core.WebMessageReceived += (_, e) =>
-        {
             try
             {
-                var json = e.WebMessageAsJson;
-                _bridge.Handle(json);
-                if (json.Contains("\"ready\"")) { _ready = true; Send(_bridge.DevicesMessage()); Send(_bridge.RivalsMessage()); Send(_bridge.TickMessage(_hardware.Last)); }
+                var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HWCTRL", _options.Demo ? "webview-demo" : "webview");
+                await _web.EnsureCoreWebView2Async(await CoreWebView2Environment.CreateAsync(null, data));
             }
-            catch (Exception x) { Log.Write("Message d'interface invalide", x); }
-        };
-        core.Navigate($"https://{Host}/index.html");
-        _leds.Start();
-        if (_options.Shots is { } dir) _ = TakeShots(dir);
+            catch (WebView2RuntimeNotFoundException)
+            {
+                MessageBox.Show("Il manque un composant Windows, « WebView2 Runtime ».\n\nInstallez-le depuis le site de Microsoft puis relancez HWCTRL.", "HWCTRL");
+                _quit = true; Close(); return;
+            }
+            var core = _web.CoreWebView2!;
+            core.SetVirtualHostNameToFolderMapping(Host, Path.Combine(AppContext.BaseDirectory, "web"), CoreWebView2HostResourceAccessKind.DenyCors);
+            core.Settings.AreDefaultContextMenusEnabled = core.Settings.IsStatusBarEnabled = core.Settings.IsZoomControlEnabled = false;
+            core.Settings.AreDevToolsEnabled = System.Diagnostics.Debugger.IsAttached;
+            // Le programme tourne en administrateur : la fenêtre n'affiche que ses propres pages.
+            core.NavigationStarting += (_, e) => e.Cancel = !e.Uri.StartsWith($"https://{Host}/", StringComparison.Ordinal);
+            core.NewWindowRequested += (_, e) => e.Handled = true;
+            core.ProcessFailed += (_, e) => { Log.Write($"Affichage interrompu : {e.ProcessFailedKind}"); if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) Post(core.Reload); };
+            core.WebMessageReceived += (_, e) =>
+            {
+                try { _bridge.Handle(e.WebMessageAsJson); }
+                catch (Exception x) { Log.Write("Message d'interface invalide", x); }
+            };
+            core.Navigate($"https://{Host}/index.html");
+            _leds.Start();
+            if (_options.Shots is { } dir) _ = TakeShots(dir);
+        }
+        catch (Exception e)
+        {
+            _initWebTask = null;
+            Log.Write("Initialisation de l'interface impossible", e);
+        }
     }
 
     /// <summary>Outil de développement : photographie chaque page puis quitte (--shots dossier).</summary>
@@ -136,12 +144,21 @@ sealed partial class MainForm : Form
     void SendConfig() => Post(() => Send(_bridge.ConfigMessage()));
     void Post(Action a) { if (IsHandleCreated && !IsDisposed) try { BeginInvoke(a); } catch (InvalidOperationException) { } }
 
+    void OnReady()
+    {
+        _ready = true;
+        Send(_bridge.CatalogMessage());
+        Send(_bridge.ConfigMessage());
+        Send(_bridge.DevicesMessage());
+        Send(_bridge.RivalsMessage());
+        Send(_bridge.TickMessage(_hardware.Last));
+    }
+
+    void OnFansDiscovered() => SendConfig();
     void OnDevices() => Post(() => Send(_bridge.DevicesMessage()));
-    int _fanCount = -1;
     void OnTick(Snapshot s) => Post(() =>
     {
         _tray.Text = Clip($"HWCTRL\nCPU {Deg(s.Cpu?.Temp)}, GPU {Deg(s.Gpu?.Temp)}");
-        if (s.Fans.Count != _fanCount) { _fanCount = s.Fans.Count; Send(_bridge.ConfigMessage()); }
         if (Shown_()) Send(_bridge.TickMessage(s));
     });
     static string Deg(double? v) => v is null ? "?" : $"{v:0} °C";
@@ -187,7 +204,8 @@ sealed partial class MainForm : Form
         {
             _wake.Unregister(null);
             SystemEvents.PowerModeChanged -= OnPower; SystemEvents.SessionEnding -= OnSessionEnding;
-            _hardware.Updated -= OnTick; _backend.Changed -= OnDevices;
+            _hardware.Updated -= OnTick; _hardware.Fans.FansDiscovered -= OnFansDiscovered; _backend.Changed -= OnDevices;
+            _bridge.Ready -= OnReady; _bridge.ConfigChanged -= SendConfig; _bridge.Dispose();
             _leds.Dispose(); _tray.Visible = false; _tray.Dispose();
         }
         base.Dispose(disposing);

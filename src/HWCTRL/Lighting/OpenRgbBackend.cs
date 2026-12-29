@@ -19,13 +19,23 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     readonly CancellationTokenSource _stop = new();
     readonly object _gate = new();
     readonly object _procGate = new();
+    readonly object _sendGate = new();
+    readonly Dictionary<string, PendingFrame> _pending = [];
+    readonly AutoResetEvent _sendSignal = new(false);
     readonly ChildProcesses _job = new();
     readonly HashSet<string> _resized = [];
-    Thread? _thread;
+    Thread? _thread, _senderThread;
     Process? _process;
     OpenRgbClient? _client;
     volatile bool _restart, _reload;
     int _disposed;
+
+    sealed class PendingFrame(LightDevice device)
+    {
+        public LightDevice Device { get; set; } = device;
+        public Color[]? Colors { get; set; }
+        public bool Hold { get; set; }
+    }
 
     public BackendState State { get; private set; } = BackendState.Starting;
     public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
@@ -37,7 +47,9 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
         {
             if (Volatile.Read(ref _disposed) != 0 || _thread is not null) return;
             _thread = new Thread(Supervise) { IsBackground = true, Name = "Lumière" };
+            _senderThread = new Thread(SendLoop) { IsBackground = true, Name = "Lumière (envoi)" };
             _thread.Start();
+            _senderThread.Start();
         }
     }
     public void Rescan() => _restart = true;
@@ -171,10 +183,16 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
 
     public void Push(LightDevice d, ReadOnlySpan<Rgb> leds)
     {
-        if (!d.Live || leds.Length == 0) return;
+        if (!d.Live || leds.Length == 0 || Volatile.Read(ref _disposed) != 0) return;
         var colors = new Color[leds.Length];
         for (var i = 0; i < leds.Length; i++) colors[i] = new Color(leds[i].R, leds[i].G, leds[i].B);
-        lock (_gate) _client?.UpdateLeds(d.Index, colors);
+        lock (_sendGate)
+        {
+            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d);
+            item.Device = d;
+            item.Colors = colors;
+        }
+        _sendSignal.Set();
     }
 
     public void TakeOver()
@@ -184,12 +202,54 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
             catch (Exception e) { Log.Write("Passage en mode direct", e); }
     }
 
-    public void Hold(LightDevice d) { if (d.Live) lock (_gate) _client?.SetCustomMode(d.Index); }
+    public void Hold(LightDevice d)
+    {
+        if (!d.Live || Volatile.Read(ref _disposed) != 0) return;
+        lock (_sendGate)
+        {
+            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d);
+            item.Device = d;
+            item.Hold = true;
+        }
+        _sendSignal.Set();
+    }
+
+    void SendLoop()
+    {
+        var batch = new List<PendingFrame>();
+        while (!_stop.IsCancellationRequested)
+        {
+            _sendSignal.WaitOne(200);
+            if (_stop.IsCancellationRequested) return;
+            batch.Clear();
+            lock (_sendGate)
+            {
+                if (_pending.Count == 0) continue;
+                batch.AddRange(_pending.Values);
+                _pending.Clear();
+            }
+            foreach (var item in batch)
+            {
+                if (_stop.IsCancellationRequested) return;
+                try
+                {
+                    lock (_gate)
+                    {
+                        if (_client is null) continue;
+                        if (item.Hold) _client.SetCustomMode(item.Device.Index);
+                        if (item.Colors is { } colors) _client.UpdateLeds(item.Device.Index, colors);
+                    }
+                }
+                catch (Exception e) { Log.Write("Envoi des couleurs", e); }
+            }
+        }
+    }
 
     void Set(BackendState state, IReadOnlyList<LightDevice> devices) { State = state; Devices = devices; Changed?.Invoke(); }
 
     void Close()
     {
+        lock (_sendGate) _pending.Clear();
         Process? p;
         lock (_procGate) { p = _process; _process = null; }
         if (p is not null)
@@ -211,9 +271,11 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _stop.Cancel();
+        _sendSignal.Set();
         Close();
-        var joined = _thread is null || _thread.Join(2000);
+        var joinedMain = _thread is null || _thread.Join(2000);
+        var joinedSender = _senderThread is null || _senderThread.Join(2000);
         _job.Dispose();
-        if (joined) _stop.Dispose();
+        if (joinedMain && joinedSender) { _stop.Dispose(); _sendSignal.Dispose(); }
     }
 }

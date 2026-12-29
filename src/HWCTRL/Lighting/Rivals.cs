@@ -65,7 +65,11 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
     public void Disable() => Run("Désactivation des programmes concurrents", () =>
     {
         _demoFixed = true;
-        if (demo) return;
+        if (demo)
+        {
+            foreach (var k in Catalog.Where(k => k.Id is "aura" or "fury" && k.Service is not null)) Remember(k.Service!, 2);
+            return;
+        }
         var ids = Detect().Where(r => r.Fix).Select(r => r.Id).ToHashSet();
         var targets = Catalog.Where(k => ids.Contains(k.Id)).ToList();
         foreach (var k in targets)
@@ -86,7 +90,13 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
     public void Restore() => Run("Rétablissement des programmes", () =>
     {
         _demoFixed = false;
-        if (demo) return;
+        if (demo)
+        {
+            lock (config.Sync)
+                foreach (var k in Catalog.Where(k => k.Id is "aura" or "fury" && k.Service is not null))
+                    config.Light.Suspended.Remove(k.Service!);
+            return;
+        }
         Dictionary<string, int> saved; lock (config.Sync) saved = new(config.Light.Suspended);
         foreach (var (name, start) in saved)
         {
