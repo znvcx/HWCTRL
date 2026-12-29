@@ -53,7 +53,6 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
     readonly Dictionary<string, int> _failures = [];
 
     public bool Critical { get; private set; }
-    public IReadOnlyCollection<string> Held => _held;
 
     public void Test(string id, DateTime now) { lock (config.Sync) _tests[id] = now.AddSeconds(6); }
     /// <summary>Refuse les commandes : laissé à son pilote jusqu'au prochain démarrage.</summary>
