@@ -44,12 +44,23 @@ public static class Effects
     {
         var n = leds.Length;
         if (n == 0) return;
+        if (fx.Kind == "temperature") { leds.Fill(HeatColor(reading ?? 0)); return; }
+        // 0 -> un tour en 20 s environ ; 100 -> un tour en 1 s.
+        double SpeedT() => time * 0.05 * Math.Pow(20, fx.Speed / 100);
+        if (fx.Kind == "cycle") { leds.Fill(Rgb.Hue(SpeedT())); return; }
+
         var count = Math.Max(1, fx.Colors.Count);
         Span<Rgb> palette = count <= 8 ? stackalloc Rgb[count] : new Rgb[count];
         for (var i = 0; i < fx.Colors.Count; i++) Rgb.TryParse(fx.Colors[i], out palette[i]);
-        // 0 -> un tour en 20 s environ ; 100 -> un tour en 1 s.
-        var t = time * 0.05 * Math.Pow(20, fx.Speed / 100);
 
+        if (fx.Kind == "breathe")
+        {
+            var tBreathe = SpeedT();
+            leds.Fill(Loop(palette, Math.Floor(tBreathe) / palette.Length).Scale(0.04 + 0.96 * Math.Pow(Math.Sin(Math.PI * Frac(tBreathe)), 2)));
+            return;
+        }
+
+        var t = fx.Kind is "rainbow" or "gradient" or "comet" ? SpeedT() : 0;
         for (var i = 0; i < n; i++)
         {
             var u = (i + 0.5) / n;
@@ -57,14 +68,11 @@ public static class Effects
             leds[i] = fx.Kind switch
             {
                 "static" => n == 1 ? palette[0] : Blend(palette, u),
-                "breathe" => Loop(palette, Math.Floor(t) / palette.Length).Scale(0.04 + 0.96 * Math.Pow(Math.Sin(Math.PI * Frac(t)), 2)),
-                "cycle" => Rgb.Hue(t),
                 "rainbow" => Rgb.Hue(u - t),
                 "gradient" => Loop(palette, u - t),
                 "comet" => Loop(palette, Math.Floor(t - u) / palette.Length).Scale(Math.Pow(1 - Frac(t - u), 5)),
                 "fire" => Flame(u, time, fx.Speed),
                 "stars" => Star(palette, i, time, fx.Speed),
-                "temperature" => HeatColor(reading ?? 0),
                 "load" => Gauge(palette, u, n, (reading ?? 0) / 100),
                 _ => default,
             };

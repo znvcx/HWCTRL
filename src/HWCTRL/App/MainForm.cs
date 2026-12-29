@@ -46,7 +46,7 @@ sealed partial class MainForm : Form
         _bridge.Ready += OnReady;
         rivals.Changed += () => { _bridge.Persist(); Post(() => Send(_bridge.RivalsMessage())); };
         rivals.Cleared += backend.Rescan;
-        _leds.Tick += (_, _) => { if (Shown_()) Send(_bridge.LedMessage()); };
+        _leds.Tick += (_, _) => { if (Shown_() && _bridge.Page is "overview" or "fans" or "light") Send(_bridge.LedMessage()); };
         SystemEvents.PowerModeChanged += OnPower;
         SystemEvents.SessionEnding += OnSessionEnding;
         _wake = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) => Post(Restore), null, -1, false);

@@ -11,8 +11,10 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
     readonly Stopwatch _clock = Stopwatch.StartNew();
     readonly Dictionary<string, (Rgb[] Colors, double At)> _sent = [];
     readonly Dictionary<string, double> _smooth = [];
+    readonly Dictionary<string, double?> _smoothed = [];
     volatile Dictionary<string, Rgb[][]> _frame = [];
     readonly Dictionary<string, double> _held = [];
+    Rgb[] _flat = [];
     /// <summary>Délai entre deux rappels du mode direct : un autre programme peut le changer à tout moment.</summary>
     const double HoldEvery = 5;
     volatile Spot? _spot;
@@ -50,8 +52,8 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
     void Draw(double now)
     {
         var s = readings();
-        var smoothed = new Dictionary<string, double?>();
-        double? ReadSmooth(string source) => smoothed.TryGetValue(source, out var v) ? v : smoothed[source] = Smooth(source, s);
+        _smoothed.Clear();
+        double? ReadSmooth(string source) => _smoothed.TryGetValue(source, out var v) ? v : _smoothed[source] = Smooth(source, s);
         if (_spot is { } old && now - old.Start > Spot.Length) _spot = null;
         var spot = _spot;
         var frame = new Dictionary<string, Rgb[][]>();
@@ -81,25 +83,29 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
             }
             if (!touched || !d.Live || backend.State != BackendState.Ready) continue;
 
-            var deviceZones = frame[d.Key];
-            var total = 0;
-            foreach (var z in deviceZones) total += z.Length;
-            var flat = new Rgb[total];
-            var offset = 0;
-            foreach (var z in deviceZones) { z.CopyTo(flat, offset); offset += z.Length; }
             var last = _sent.GetValueOrDefault(d.Key);
             // Chaque valeur écrite dans une barrette coûte 10 ms : jusqu'à 0,4 s pour une image entière.
             // Moins d'images et des teintes arrondies, donc moins de valeurs changées, suivent mieux l'effet.
             var ram = d.Type == "Dram";
-            if (ram) for (var i = 0; i < flat.Length; i++) flat[i] = Coarse(flat[i]);
             var interval = ram ? 0.25 : 0;
             if (now - last.At < interval) continue;
+
+            var deviceZones = frame[d.Key];
+            var total = 0;
+            foreach (var z in deviceZones) total += z.Length;
+            if (_flat.Length < total) _flat = new Rgb[total];
+            var flat = _flat.AsSpan(0, total);
+            var offset = 0;
+            foreach (var z in deviceZones) { z.CopyTo(flat[offset..]); offset += z.Length; }
+            if (ram) for (var i = 0; i < flat.Length; i++) flat[i] = Coarse(flat[i]);
             // Image identique : inutile de renvoyer, sauf un rappel toutes les deux secondes.
-            if (last.Colors is not null && now - last.At < 2 && flat.AsSpan().SequenceEqual(last.Colors)) continue;
+            if (last.Colors is not null && now - last.At < 2 && flat.SequenceEqual(last.Colors)) continue;
             // Sans effet sur la mémoire vive : le moteur RGB y retient le dernier mode écrit et ne le renvoie pas.
             if (!ram && now - _held.GetValueOrDefault(d.Key, double.MinValue) >= HoldEvery) { backend.Hold(d); _held[d.Key] = now; }
             backend.Push(d, flat);
-            _sent[d.Key] = (flat, now);
+            var stored = last.Colors is not null && last.Colors.Length == total ? last.Colors : new Rgb[total];
+            flat.CopyTo(stored);
+            _sent[d.Key] = (stored, now);
         }
         _frame = frame;
     }
