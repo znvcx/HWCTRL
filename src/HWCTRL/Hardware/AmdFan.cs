@@ -90,6 +90,7 @@ public sealed unsafe class AmdFan : IDisposable
             // Le programme s'est arrêté sans rendre la main : on remet d'abord l'état d'origine.
             try { _original = JsonSerializer.Deserialize<Original>(File.ReadAllText(_backup)); Restore(); }
             catch (Exception e) when (e is JsonException or IOException) { Log.Write("Sauvegarde GPU illisible", e); }
+            catch (InvalidOperationException e) { Log.Write("Restauration du GPU impossible", e); }
         }
     }
 

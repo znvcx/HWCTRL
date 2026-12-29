@@ -370,6 +370,18 @@ public class LightEngineTests
     }
 
     [Fact]
+    public void LightEngine_disposes_cleanly_and_idempotently()
+    {
+        var r = new Recorder();
+        using var e = new LightEngine(r, new AppConfig(), () => Snapshot.Empty);
+        e.Start();
+        Thread.Sleep(80);
+        e.Dispose();
+        e.Dispose();
+        e.Start();
+    }
+
+    [Fact]
     public void OpenRgbBackend_and_ChildProcesses_dispose_cleanly_and_idempotently()
     {
         using var job = new ChildProcesses();

@@ -17,10 +17,21 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
     const double HoldEvery = 5;
     volatile Spot? _spot;
     bool _failed;
+    readonly object _gate = new();
+    Thread? _thread;
+    bool _disposed;
 
     sealed record Spot(string Device, int Zone, double Start) { public const double Length = 6; }
 
-    public void Start() => new Thread(Run) { IsBackground = true, Name = "Effets" }.Start();
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _thread is not null) return;
+            _thread = new Thread(Run) { IsBackground = true, Name = "Effets" };
+            _thread.Start();
+        }
+    }
 
     /// <summary>Fait clignoter une zone en blanc, le reste éteint, pour savoir à quoi elle correspond dans le boîtier.</summary>
     public void Identify(string device, int zone) => _spot = new(device, zone, _clock.Elapsed.TotalSeconds);
@@ -138,5 +149,16 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
         }
     });
 
-    public void Dispose() => _stop.Cancel();
+    public void Dispose()
+    {
+        Thread? thread;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            thread = _thread;
+            _stop.Cancel();
+        }
+        if (thread is null || thread.Join(2000)) _stop.Dispose();
+    }
 }
