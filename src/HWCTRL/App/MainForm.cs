@@ -211,5 +211,7 @@ sealed partial class MainForm : Form
         base.Dispose(disposing);
     }
 
-    [LibraryImport("dwmapi.dll")] private static partial int DwmSetWindowAttribute(nint hwnd, int attr, ref int value, int size);
+    [LibraryImport("dwmapi.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int DwmSetWindowAttribute(nint hwnd, int attr, ref int value, int size);
 }
