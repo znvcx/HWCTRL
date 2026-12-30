@@ -21,6 +21,7 @@ sealed partial class MainForm : Form
     readonly RegisteredWaitHandle _wake;
     readonly Dictionary<string, ToolStripMenuItem> _profiles = [];
     Task? _initWebTask;
+    string? _sentLeds;
     bool _quit, _ready, _startHidden;
 
     public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, Options options, WaitHandle wake)
@@ -47,7 +48,8 @@ sealed partial class MainForm : Form
         rivals.Changed += () => { _bridge.Persist(); Post(() => Send(_bridge.RivalsMessage())); };
         rivals.Cleared += backend.Rescan;
         telemetry.Changed += () => Post(() => Send(_bridge.TelemetryMessage()));
-        _leds.Tick += (_, _) => { if (Shown_() && _bridge.Page is "overview" or "fans" or "light") Send(_bridge.LedMessage()); };
+        // Couleurs inchangées (lumière éteinte, effet fixe) : inutile de les renvoyer à la page.
+        _leds.Tick += (_, _) => { if (Shown_() && _bridge.Page is "overview" or "fans" or "light" && _bridge.LedMessage() is var m && m != _sentLeds) Send(_sentLeds = m); };
         SystemEvents.PowerModeChanged += OnPower;
         SystemEvents.SessionEnding += OnSessionEnding;
         _wake = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) => Post(Restore), null, -1, false);
@@ -148,6 +150,7 @@ sealed partial class MainForm : Form
     void OnReady()
     {
         _ready = true;
+        _sentLeds = null; // page neuve ou rechargée : elle n'a encore aucune couleur
         Send(_bridge.CatalogMessage());
         Send(_bridge.TelemetryMessage());
         Send(_bridge.ConfigMessage());

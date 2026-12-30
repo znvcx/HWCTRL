@@ -263,7 +263,7 @@ function light() {
   };
   const stage = driven.flatMap(d => d.zones.filter(z => z.leds > 0).map(z => ({ d, z, i: d.zones.indexOf(z), canvas: h('canvas') })));
   const tiles = Object.entries(EFFECTS).map(([kind, [name]]) => ({ kind, name, canvas: h('canvas') }));
-  onLeds = m => { for (const s of stage) paintLeds(s.canvas, S.leds[s.d.key]?.[s.i] ?? ''); if (m?.previews) for (const t of tiles) paintSmooth(t.canvas, m.previews[t.kind]); };
+  onLeds = () => { for (const s of stage) paintLeds(s.canvas, S.leds[s.d.key]?.[s.i] ?? ''); if (S.previews) for (const t of tiles) paintSmooth(t.canvas, S.previews[t.kind]); };
   const colors = h('div', { class: 'swatches' }, fx.colors.map((c, i) => h('input', { type: 'color', value: c, 'aria-label': `Couleur ${i + 1}`, 'data-key': 'color' + i, oninput: e => apply({ colors: fx.colors.map((x, j) => j === i ? e.target.value : x) }) })),
     fx.colors.length < 5 && h('button', { class: 'btn', 'data-key': 'color-add', 'aria-label': 'Ajouter une couleur', onclick: () => {
       const next = [...fx.colors, '#FFFFFF'];
@@ -373,7 +373,9 @@ function render() {
   if (focus) document.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   if (S.tick) live.forEach(f => f());
   onLeds?.();
+  tint(); // les rotors viennent d'être recréés, et des couleurs inchangées ne sont pas renvoyées
 }
+const tint = () => tintRotors(S.config?.light.on ? Object.values(S.leds).flat().join('') : '');
 
 let shape = '';
 function receive(m) {
@@ -404,13 +406,15 @@ function receive(m) {
     alert.hidden = !text; if (alert.textContent !== text) alert.textContent = text;
   } else if (m.t === 'leds') {
     S.leds = m.devices;
-    tintRotors(S.config?.light.on ? Object.values(m.devices).flat().join('') : '');
-    onLeds?.(m);
+    if (m.previews) S.previews = m.previews;
+    tint();
+    onLeds?.();
   }
 }
 
 function route() { const p = location.hash.slice(1); S.page = VIEWS[p] ? p : 'overview'; send({ t: 'page', page: S.page }); main.scrollTop = 0; render(); }
 addEventListener('hashchange', route);
+addEventListener('resize', () => onLeds?.()); // les LED sont dessinées à la largeur du canvas
 window.chrome?.webview?.addEventListener('message', e => receive(e.data));
 route();
 send({ t: 'ready' });
