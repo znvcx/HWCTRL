@@ -186,6 +186,43 @@ public sealed class IssueRegressionTests
     }
 
     [Fact]
+    public void HardwareLoop_hands_fans_back_on_suspend_and_drives_them_again_after_resume()
+    {
+        var reads = 0;
+        var released = 0;
+        using var driven = new ManualResetEventSlim();
+        var source = new CallbackSource
+        {
+            OnRead = () =>
+            {
+                Interlocked.Increment(ref reads);
+                return new Snapshot("", new("CPU", 60, 20, null, null), null, null,
+                    [new("fan1", "Fan 1", "MB", 900, 40, false)], []);
+            },
+            OnSetDuty = (_, _) => driven.Set(),
+            OnRelease = _ => Interlocked.Increment(ref released),
+        };
+        using var loop = new HardwareLoop(source, new AppConfig { Profile = "performance" });
+        loop.Start();
+        Assert.True(driven.Wait(TimeSpan.FromSeconds(5)));
+
+        loop.Suspend();
+        Assert.Equal(1, Volatile.Read(ref released));
+        Assert.False(loop.Fans.HasHeld);
+        var readsAtSuspend = Volatile.Read(ref reads);
+        driven.Reset();
+        // Plus d'un cycle : en veille, le matériel n'est ni lu ni commandé.
+        Assert.False(driven.Wait(TimeSpan.FromSeconds(2.5)));
+        Assert.Equal(readsAtSuspend, Volatile.Read(ref reads));
+
+        loop.Resume();
+        Assert.True(driven.Wait(TimeSpan.FromSeconds(5)));
+
+        loop.Dispose();
+        Assert.Equal(2, Volatile.Read(ref released));
+    }
+
+    [Fact]
     public async Task Telemetry_handles_consent_withdrawal_during_inflight_send()
     {
         var dir = Directory.CreateTempSubdirectory("hwctrl-tel-offline");
