@@ -395,7 +395,8 @@ function receive(m) {
   else if (m.t === 'tick') {
     S.tick = m;
     const now = Date.now() / 1000;
-    if (m.cpu || m.gpu) S.history.push({ t: now, cpu: m.cpu?.temp ?? null, gpu: m.gpu?.temp ?? null });
+    // En cas d'erreur de lecture, les mesures reçues sont les anciennes : la courbe s'interrompt.
+    if (m.cpu || m.gpu) S.history.push({ t: now, cpu: m.error ? null : m.cpu?.temp ?? null, gpu: m.error ? null : m.gpu?.temp ?? null });
     while (S.history.length && S.history[0].t < now - SPAN - 5) S.history.shift();
     const next = JSON.stringify([!!m.cpu, m.temps.length, m.fans.map(f => [f.id, f.faulty, S.config && isUsed(f)])]);
     if (next !== shape && !main.querySelector('input:focus, select:focus')) { shape = next; render(); } else live.forEach(f => f());

@@ -73,6 +73,8 @@ public sealed class HardwareLoop : IDisposable
                             lastRestore = now;
                             lock (_io) if (!_closed && Fans.HasHeld) Fans.ReleaseAll();
                         }
+                        // L'interface doit être prévenue : sans cela elle garde les dernières mesures sans rien signaler.
+                        Updated?.Invoke(Last);
                     }
                     if (failures <= 3 || failures % 60 == 0) Log.Write("Erreur de lecture du matériel", e);
                 }

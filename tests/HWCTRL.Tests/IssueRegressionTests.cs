@@ -175,6 +175,17 @@ public sealed class IssueRegressionTests
     }
 
     [Fact]
+    public void HardwareLoop_notifies_the_interface_of_persistent_read_failures()
+    {
+        var notified = new ManualResetEventSlim();
+        var source = new CallbackSource { OnRead = () => throw new InvalidOperationException("read failed") };
+        using var loop = new HardwareLoop(source, new AppConfig());
+        loop.Updated += _ => { if (loop.Error == "read failed") notified.Set(); };
+        loop.Start();
+        Assert.True(notified.Wait(TimeSpan.FromSeconds(12)));
+    }
+
+    [Fact]
     public async Task Telemetry_handles_consent_withdrawal_during_inflight_send()
     {
         var dir = Directory.CreateTempSubdirectory("hwctrl-tel-offline");
