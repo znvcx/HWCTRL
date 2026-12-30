@@ -14,13 +14,14 @@ static class Diagnostic
     public static int Run(string report, string data)
     {
         using var w = new StreamWriter(report) { AutoFlush = true };
-        try { Fans(w, data); } catch (Exception e) { w.WriteLine("ERREUR ventilateurs : " + e); }
+        var fansOk = false;
+        try { fansOk = Fans(w, data); } catch (Exception e) { w.WriteLine("ERREUR ventilateurs : " + e); }
         try { Lights(w, data); } catch (Exception e) { w.WriteLine("ERREUR lumière : " + e); }
         w.WriteLine("FIN");
-        return 0;
+        return fansOk ? 0 : 1;
     }
 
-    static void Fans(TextWriter w, string data)
+    static bool Fans(TextWriter w, string data)
     {
         using var hw = new LhmSource(data);
         hw.Open();
@@ -35,16 +36,35 @@ static class Diagnostic
         w.WriteLine($"PawnIO : {SystemIntegration.PawnIoInstalled}");
         w.WriteLine($"Carte mère : {before.Board}\nCPU : {before.Cpu}\nGPU : {before.Gpu}\nRAM : {before.Ram}");
         foreach (var t in before.Temps) w.WriteLine($"  {t.Value,6:0.0} °C  {t.Name} ({t.Device})");
-        Snapshot during, after;
+        Snapshot during;
+        bool restored;
         try { during = Settle(8, () => { foreach (var f in before.Fans) hw.SetDuty(f.Id, 100); }); }
-        finally { foreach (var f in before.Fans) hw.Release(f.Id); }
-        after = Settle(9);
+        finally { restored = RestoreFans(w, hw, before.Fans); }
+        if (!restored) return false;
+        var after = Settle(9);
         w.WriteLine("Ventilateurs : avant -> à fond -> rendu au BIOS");
         foreach (var f in before.Fans)
         {
             var (d, a) = (during.Fans.First(x => x.Id == f.Id), after.Fans.First(x => x.Id == f.Id));
             w.WriteLine($"  {f.Name,-18} {f.Rpm,5:0} tr/min {f.Duty,4:0} %  -> {d.Rpm,5:0} tr/min {d.Duty,4:0} %  -> {a.Rpm,5:0} tr/min {a.Duty,4:0} %   {f.Id}");
         }
+        return true;
+    }
+
+    internal static bool RestoreFans(TextWriter w, IHardwareSource hw, IReadOnlyList<FanReading> fans)
+    {
+        var failures = new List<string>();
+        foreach (var f in fans)
+        {
+            try { hw.Release(f.Id); }
+            catch (Exception e) { failures.Add($"Restitution du ventilateur {f.Id} impossible ({e.GetType().Name}, 0x{e.HResult:X8}). Vérifiez son mode automatique dans le BIOS ou le pilote graphique."); }
+        }
+        foreach (var failure in failures)
+        {
+            Log.Write($"Diagnostic : {failure}");
+            w.WriteLine($"ERREUR ventilateurs : {failure}");
+        }
+        return failures.Count == 0;
     }
 
     static void Lights(TextWriter w, string data)

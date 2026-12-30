@@ -14,10 +14,11 @@ public class FanTests
         public Snapshot Read() => Snapshot.Empty;
         public string? Broken;
         public bool FailRelease;
+        public string? FailReleaseFor;
         public void SetDuty(string id, double p) { if (id == Broken) throw new InvalidOperationException(); Duties[id] = p; }
         public void Release(string id)
         {
-            if (FailRelease) throw new InvalidOperationException();
+            if (FailRelease || id == FailReleaseFor) throw new InvalidOperationException("Détail de panne privé");
             Duties.Remove(id);
             Released.Add(id);
         }
@@ -28,6 +29,19 @@ public class FanTests
         new("", cpu is null ? null : new("cpu", cpu, 10, null, null), gpu is null ? null : new("gpu", gpu, 10, null, null), null, fans, []);
     static FanReading Fan(string id = "a", double duty = 40, double rpm = 900, bool gpu = false) => new(id, id, "", rpm, duty, gpu);
     static readonly DateTime Now = new(2026, 1, 1);
+
+    [Fact]
+    public void Diagnostic_restores_other_fans_after_a_release_failure()
+    {
+        using var src = new FakeSource { FailReleaseFor = "a" };
+        using var report = new StringWriter();
+
+        Assert.False(Diagnostic.RestoreFans(report, src, [Fan("a"), Fan("b")]));
+
+        Assert.Equal(["b"], src.Released);
+        Assert.Contains("Restitution du ventilateur a impossible (InvalidOperationException", report.ToString());
+        Assert.DoesNotContain("Détail de panne privé", report.ToString());
+    }
 
     [Theory]
     [InlineData(10, 30)] [InlineData(35, 30)] [InlineData(45, 37.5)] [InlineData(85, 100)] [InlineData(120, 100)]
