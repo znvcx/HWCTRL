@@ -55,7 +55,8 @@ static class Program
         using (var form = new MainForm(store, config, hardware, backend, light, rivals, telemetry, options, wake)) { rivals.Start(); Application.Run(form); }
 
         hardware.Dispose();
-        try { store.Save(config); File.Delete(running); } catch (IOException e) { Log.Write("Fermeture", e); }
+        try { File.Delete(running); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Write("Fermeture", e); }
+        try { store.Save(config); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Write("Fermeture", e); }
         return 0;
     }
 
@@ -115,18 +116,31 @@ static class Watchdog
         try { using var p = Process.GetProcessById(pid); p.WaitForExit(); } catch (ArgumentException) { }
         Thread.Sleep(1500);
         var running = Path.Combine(data, "running");
-        if (!File.Exists(running) || File.ReadAllText(running) != pid.ToString()) return 0;
+        if (!ShouldRestart(running, pid)) return 0;
 
         // Trois relances au plus en dix minutes : au-delà, le problème ne se réglera pas tout seul.
         var history = Path.Combine(data, "restarts");
-        var recent = (File.Exists(history) ? File.ReadAllLines(history) : [])
-            .Where(l => long.TryParse(l, out var t) && DateTime.UtcNow - new DateTime(t) < TimeSpan.FromMinutes(10)).ToList();
+        var now = DateTime.UtcNow;
+        var recent = FilterRecentRestarts(File.Exists(history) ? File.ReadAllLines(history) : [], now);
         if (recent.Count >= 3) { Log.Write("Trop d'arrêts inattendus, relance abandonnée"); return 1; }
-        File.WriteAllLines(history, recent.Append(DateTime.UtcNow.Ticks.ToString()));
+        File.WriteAllLines(history, recent.Append(now.Ticks.ToString()));
         Log.Write("Arrêt inattendu, relance");
         var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, ArgumentList = { "--tray" } };
         if (data != Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HWCTRL")) { info.ArgumentList.Add("--data"); info.ArgumentList.Add(data); }
         Process.Start(info)?.Dispose();
         return 0;
+    }
+
+    internal static bool ShouldRestart(string runningFile, int pid) =>
+        File.Exists(runningFile) && File.ReadAllText(runningFile) == pid.ToString();
+
+    internal static List<string> FilterRecentRestarts(IEnumerable<string> lines, DateTime now)
+    {
+        var min = DateTime.MinValue.Ticks;
+        var max = DateTime.MaxValue.Ticks;
+        var window = TimeSpan.FromMinutes(10);
+        return [.. lines.Where(l =>
+            long.TryParse(l, out var t) && t >= min && t <= max &&
+            now - new DateTime(t, DateTimeKind.Utc) < window)];
     }
 }

@@ -15,11 +15,14 @@ static class Diagnostic
     {
         using var w = new StreamWriter(report) { AutoFlush = true };
         var fansOk = false;
-        try { fansOk = Fans(w, data); } catch (Exception e) { w.WriteLine("ERREUR ventilateurs : " + e); }
-        try { Lights(w, data); } catch (Exception e) { w.WriteLine("ERREUR lumière : " + e); }
+        var lightsOk = false;
+        try { fansOk = Fans(w, data); } catch (Exception e) { w.WriteLine($"ERREUR ventilateurs : {FormatError(e)}"); }
+        try { lightsOk = Lights(w, data); } catch (Exception e) { w.WriteLine($"ERREUR lumière : {FormatError(e)}"); }
         w.WriteLine("FIN");
-        return fansOk ? 0 : 1;
+        return fansOk && lightsOk ? 0 : 1;
     }
+
+    static string FormatError(Exception e) => $"{e.GetType().Name} (0x{e.HResult:X8})";
 
     static bool Fans(TextWriter w, string data)
     {
@@ -67,21 +70,35 @@ static class Diagnostic
         return failures.Count == 0;
     }
 
-    static void Lights(TextWriter w, string data)
+    static bool Lights(TextWriter w, string data)
     {
         using var backend = new OpenRgbBackend(Program.EnginePath, Path.Combine(data, "openrgb"), new AppConfig { Light = { Touched = true } });
         backend.Start();
         var clock = Stopwatch.StartNew();
         while (backend.State == BackendState.Starting && clock.Elapsed.TotalSeconds < 40) Thread.Sleep(100);
+        var state = backend.State;
+        if (state != BackendState.Ready)
+        {
+            w.WriteLine($"ERREUR lumière : moteur RGB {state} après {clock.Elapsed.TotalSeconds:0.0} s");
+            return false;
+        }
         Thread.Sleep(1500);
         w.WriteLine($"Moteur RGB : {backend.State} en {clock.Elapsed.TotalSeconds:0.0} s");
+        var ok = backend.State == BackendState.Ready;
         foreach (var d in backend.Devices)
         {
             w.WriteLine($"  {d.Name} [{d.Type}] pilotable={d.Live} : " + string.Join(", ", d.Zones.Select(z => $"{z.Name}={z.Leds}")));
+            if (!d.Live) continue;
             var leds = new Rgb[d.Leds];
+            var before = backend.ConfirmedSends;
             var t = Stopwatch.StartNew();
-            for (var i = 0; i < 60; i++) { Effects.Render(new() { Kind = "rainbow", Speed = 70 }, i / 30.0, null, leds); backend.Push(d, leds); Thread.Sleep(33); }
-            w.WriteLine($"    60 images envoyées en {t.Elapsed.TotalSeconds:0.0} s, état {backend.State}");
+            const int requested = 60;
+            for (var i = 0; i < requested; i++) { Effects.Render(new() { Kind = "rainbow", Speed = 70 }, i / 30.0, null, leds); backend.Push(d, leds); Thread.Sleep(33); }
+            Thread.Sleep(250);
+            var confirmed = backend.ConfirmedSends - before;
+            if (confirmed == 0 || backend.State != BackendState.Ready) ok = false;
+            w.WriteLine($"    {requested} images demandées, {confirmed} envoyées en {t.Elapsed.TotalSeconds:0.0} s, état {backend.State}");
         }
+        return ok;
     }
 }

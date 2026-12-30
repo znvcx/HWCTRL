@@ -19,7 +19,19 @@ static class SystemIntegration
 
     public static void OpenFiguresPage() => Process.Start(new ProcessStartInfo(HwCtrl.Core.Telemetry.PublicPage) { UseShellExecute = true })?.Dispose();
 
-    public static bool AutostartEnabled => Schtasks("/Query", "/TN", Task) == 0;
+    public enum AutostartState { Unknown, Disabled, Enabled }
+
+    public static AutostartState AutostartStatus
+    {
+        get
+        {
+            var code = Schtasks("/Query", "/TN", Task);
+            if (code == 0) return AutostartState.Enabled;
+            if (code == 1) return AutostartState.Disabled;
+            Log.Write($"Tâche planifiée (vérification) : code {code}");
+            return AutostartState.Unknown;
+        }
+    }
 
     /// <summary>
     /// Tâche planifiée plutôt que clé de registre : elle démarre en administrateur sans demande à chaque session.

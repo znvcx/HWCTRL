@@ -85,28 +85,72 @@ public sealed unsafe class AmdFan : IDisposable
         if (File.Exists(_backup))
         {
             // Le programme s'est arrêté sans rendre la main : on remet d'abord l'état d'origine.
-            try { _original = JsonSerializer.Deserialize<Original>(File.ReadAllText(_backup)); Restore(); }
+            try
+            {
+                var parsed = ParseOriginal(File.ReadAllText(_backup));
+                if (parsed is null) Log.Write("Sauvegarde GPU invalide ou incomplète, GPU laissé au pilote");
+                else { _original = parsed; Restore(); }
+            }
             catch (Exception e) when (e is JsonException or IOException) { Log.Write("Sauvegarde GPU illisible", e); }
             catch (InvalidOperationException e) { Log.Write("Restauration du GPU impossible", e); }
         }
     }
 
+    internal readonly record struct SetpointDecision(bool Apply, int Target, int Speed, bool ZeroRpm);
+
+    internal static Original? ParseOriginal(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (!TryGetBool(root, "Factory", out var factory) && !TryGetBool(root, "factory", out factory)) return null;
+        if (!TryGetBool(root, "ZeroRpm", out var zeroRpm) && !TryGetBool(root, "zeroRpm", out zeroRpm)) return null;
+        if (!root.TryGetProperty("Points", out var pointsEl) && !root.TryGetProperty("points", out pointsEl)) return null;
+        if (pointsEl.ValueKind != JsonValueKind.Array || pointsEl.GetArrayLength() == 0) return null;
+        var points = new List<int[]>(pointsEl.GetArrayLength());
+        foreach (var item in pointsEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() != 2) return null;
+            if (!item[0].TryGetInt32(out var temp) || !item[1].TryGetInt32(out var speed)) return null;
+            points.Add([temp, speed]);
+        }
+        return new Original(factory, zeroRpm, points);
+
+        static bool TryGetBool(JsonElement obj, string name, out bool value)
+        {
+            value = false;
+            if (!obj.TryGetProperty(name, out var prop)) return false;
+            if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+            value = prop.GetBoolean();
+            return true;
+        }
+    }
+
+    internal static SetpointDecision DecideSetpoint(
+        double percent, bool hasZeroRpm, int minSpeed, int maxSpeed,
+        int applied, DateTime appliedAt, DateTime now)
+    {
+        var target = percent <= 0 && hasZeroRpm ? 0 : Math.Clamp((int)Math.Round(percent), Math.Max(1, minSpeed), maxSpeed);
+        var urgent = target >= maxSpeed && applied < maxSpeed;
+        if (target == applied || (!urgent && applied >= 0 && (Math.Abs(target - applied) < 2 || now - appliedAt < TimeSpan.FromSeconds(2))))
+            return new(false, target, Math.Max(target, minSpeed), target == 0);
+        return new(true, target, Math.Max(target, minSpeed), target == 0);
+    }
+
     public void Set(double percent)
     {
-        var target = percent <= 0 && _hasZeroRpm ? 0 : Math.Clamp((int)Math.Round(percent), Math.Max(1, _speed.Min), _speed.Max);
-        // Chaque envoi reprogramme le pilote : on évite les variations infimes.
-        var urgent = target >= _speed.Max && _applied < _speed.Max;
-        if (target == _applied || (!urgent && _applied >= 0 && (Math.Abs(target - _applied) < 2 || DateTime.UtcNow - _appliedAt < TimeSpan.FromSeconds(2)))) return;
+        var now = DateTime.UtcNow;
+        var decision = DecideSetpoint(percent, _hasZeroRpm, _speed.Min, _speed.Max, _applied, _appliedAt, now);
+        if (!decision.Apply) return;
         if (_original is null)
         {
             var o = Capture();
             File.WriteAllText(_backup, JsonSerializer.Serialize(o));
             _original = o;
         }
-        if (_hasZeroRpm) SetZeroRpm(target == 0);
-        var speed = Math.Max(target, _speed.Min);
-        Write([.. _original.Points.Select(p => new[] { p[0], speed })]);
-        (_applied, _appliedAt) = (target, DateTime.UtcNow);
+        if (_hasZeroRpm) SetZeroRpm(decision.ZeroRpm);
+        Write([.. _original.Points.Select(p => new[] { p[0], decision.Speed })]);
+        (_applied, _appliedAt) = (decision.Target, now);
     }
 
     public void Restore()

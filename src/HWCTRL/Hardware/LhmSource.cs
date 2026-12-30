@@ -17,6 +17,7 @@ public sealed class LhmSource(string stateDirectory) : IHardwareSource
     };
     readonly Dictionary<string, IControl> _controls = [];
     readonly Dictionary<string, AmdFan> _amdById = [];
+    readonly Dictionary<string, int> _readFailures = [];
     IReadOnlyList<AmdFan> _amdFans = [];
     int _reads;
 
@@ -33,8 +34,18 @@ public sealed class LhmSource(string stateDirectory) : IHardwareSource
         {
             // Interroger les disques est lent et les empêcherait de se mettre en veille.
             if (h.HardwareType == HardwareType.Storage && _reads % 15 != 0) continue;
-            try { h.Update(); }
-            catch (Exception e) { if (_reads % 300 == 0) Log.Write($"Lecture de {h.Name} impossible", e); }
+            try
+            {
+                h.Update();
+                _readFailures.Remove(h.Identifier.ToString());
+            }
+            catch (Exception e)
+            {
+                var key = h.Identifier.ToString();
+                var count = _readFailures.GetValueOrDefault(key) + 1;
+                _readFailures[key] = count;
+                if (count == 1 || count % 300 == 0) Log.Write($"Lecture de {h.Name} impossible", e);
+            }
         }
         _reads++;
 

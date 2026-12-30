@@ -12,7 +12,7 @@
 - **Des courbes que tu dessines à la souris.** Chaque ventilateur suit le processeur, la carte graphique ou le plus chaud des deux. « Repérer » t'aide à savoir lequel tu règles.
 - **Toutes les lumières ensemble.** Carte mère, mémoire, bandes LED, souris : dix effets, de l'arc-en-ciel au feu, dont deux qui réagissent à la température et à la charge.
 - **Les programmes en conflit, repérés.** AURA, FURY CTRL ou l'éclairage dynamique de Windows se disputent tes LED ? HWCTRL les signale et les désactive si tu veux. Tu peux les réactiver ensuite.
-- **Ta sécurité d'abord.** En cas de surchauffe, tout passe à fond. Au moindre problème, la carte mère reprend la main.
+- **Ta sécurité d'abord.** En cas de surchauffe, les ventilateurs pilotés passent à fond. En cas d'erreur répétée ou de sonde muette, ils sont rendus au BIOS.
 
 | Une courbe par ventilateur | Dix effets lumineux |
 | --- | --- |
@@ -34,10 +34,10 @@ Juste pour voir : `HWCTRL.exe --demo` ouvre une machine simulée, sans toucher a
 
 ## Sécurités
 
-- À 95 °C (CPU ou GPU), tous les ventilateurs pilotés passent à fond jusqu'au retour sous 85 °C.
-- Sonde muette, erreur répétée, mise en veille ou fermeture : les ventilateurs sont rendus au BIOS.
+- À 95 °C (CPU ou GPU), les ventilateurs pilotés (hors mode Auto) passent à fond jusqu'au retour sous 85 °C ou la perte de la mesure. Le mode Auto reste prioritaire et laisse le BIOS ou le pilote graphique gérer la vitesse.
+- Sonde muette : le ventilateur qui la suit est rendu au BIOS. Erreurs de lecture : après trois échecs consécutifs, une restitution générale est tentée (puis relancée si les échecs persistent). Mise en veille ou fermeture : les ventilateurs sont rendus au BIOS.
 - Si le programme est tué, un processus de surveillance le relance.
-- Un canal bloqué à 100 % par le BIOS est considéré comme une pompe : les profils n'y touchent pas.
+- À sa découverte, un canal hors GPU à au moins 99 % et plus de 1 500 tr/min est considéré comme une pompe : les profils n'y touchent pas.
 
 ## Éclairage
 
@@ -51,7 +51,7 @@ Rien n'est propre à une machine : tout est détecté au démarrage. Les courbes
 
 ## Températures dans une autre application
 
-Tant qu'il est ouvert, HWCTRL donne la température du processeur et de la carte graphique aux programmes du PC, comme la barre de [Hodag](https://github.com/znvcx/hodag) : `http://127.0.0.1:8734/Sensor?action=Get&id=cpu.temp` (ou `gpu.temp`). Lecture seule, inaccessible depuis le réseau.
+Tant qu'il est ouvert, HWCTRL donne la température du processeur et de la carte graphique aux programmes du PC, comme la barre de [Hodag](https://github.com/znvcx/hodag) : `http://127.0.0.1:8734/Sensor?action=Get&id=cpu.temp` (ou `gpu.temp`). En mode démonstration (`--demo`), ce serveur écoute sur le port `8735` avec des mesures simulées. Lecture seule, inaccessible depuis le réseau.
 
 ## Participation
 

@@ -35,26 +35,46 @@ public sealed class HardwareLoop : IDisposable
         var clock = Stopwatch.StartNew();
         var previous = clock.Elapsed.TotalSeconds;
         var failures = 0;
+        var lastRestore = double.NegativeInfinity;
         while (!_stop.IsCancellationRequested)
         {
             var started = clock.Elapsed.TotalSeconds;
             if (!_suspended)
                 try
                 {
+                    var skipped = false;
                     lock (_io)
                     {
                         if (_closed) return;
-                        Last = _source.Read();
-                        Fans.Tick(Last, Math.Clamp(started - previous, 0.1, 5), DateTime.UtcNow);
+                        if (_suspended) skipped = true;
+                        else
+                        {
+                            Last = _source.Read();
+                            Fans.Tick(Last, Math.Clamp(started - previous, 0.1, 5), DateTime.UtcNow);
+                        }
                     }
-                    failures = 0; Error = null;
-                    Updated?.Invoke(Last);
+                    if (!skipped)
+                    {
+                        failures = 0; Error = null; lastRestore = double.NegativeInfinity;
+                        Updated?.Invoke(Last);
+                    }
                 }
                 catch (Exception e)
                 {
-                    // Après trois échecs de suite, on ne pilote plus à l'aveugle : retour au BIOS.
-                    if (++failures == 3) { Fans.ReleaseAll(); Error = e.Message; }
-                    if (failures <= 3) Log.Write("Erreur de lecture du matériel", e);
+                    // Après trois échecs de suite, on ne pilote plus à l'aveugle : retour au BIOS,
+                    // sérialisé avec la fermeture et retenté à cadence bornée si des ventilateurs restent tenus.
+                    failures++;
+                    if (failures >= 3)
+                    {
+                        Error = e.Message;
+                        var now = clock.Elapsed.TotalSeconds;
+                        if (now - lastRestore >= 5 || failures == 3)
+                        {
+                            lastRestore = now;
+                            lock (_io) if (!_closed && Fans.HasHeld) Fans.ReleaseAll();
+                        }
+                    }
+                    if (failures <= 3 || failures % 60 == 0) Log.Write("Erreur de lecture du matériel", e);
                 }
             previous = started;
             _stop.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(Math.Max(0.1, 1 - (clock.Elapsed.TotalSeconds - started))));
