@@ -52,6 +52,7 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
     readonly HashSet<string> _held = [];
     readonly Dictionary<string, DateTime> _tests = [];
     readonly Dictionary<string, int> _failures = [];
+    readonly Dictionary<string, int> _releaseFailures = [];
 
     public bool Critical { get; private set; }
     public bool HasHeld { get { lock (_state) return _held.Count > 0; } }
@@ -109,25 +110,38 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
         // Appels matériels hors de config.Sync pour ne pas bloquer WebView2 ni le rendu RGB.
         foreach (var (fan, duty, release) in actions)
         {
-            try
+            if (duty is { } d)
             {
-                if (duty is { } d)
+                try
                 {
                     lock (_state) _held.Add(fan.Id);
                     source.SetDuty(fan.Id, d);
-                    lock (_state) _failures.Remove(fan.Id);
+                    lock (_state) { _failures.Remove(fan.Id); _releaseFailures.Remove(fan.Id); }
                 }
-                else if (release)
+                catch (Exception e)
                 {
-                    source.Release(fan.Id);
-                    lock (_state) _held.Remove(fan.Id);
+                    // Un ventilateur en panne ne doit pas empêcher de piloter les autres.
+                    lock (_state) _failures[fan.Id] = _failures.GetValueOrDefault(fan.Id) + 1;
+                    Log.Write($"Commande refusée par {fan.Name} ({fan.Id})", e);
                 }
             }
-            catch (Exception e)
+            else if (release)
             {
-                // Un ventilateur en panne ne doit pas empêcher de piloter les autres.
-                lock (_state) _failures[fan.Id] = _failures.GetValueOrDefault(fan.Id) + 1;
-                Log.Write($"Commande refusée par {fan.Name} ({fan.Id})", e);
+                try
+                {
+                    source.Release(fan.Id);
+                    lock (_state) { _held.Remove(fan.Id); _releaseFailures.Remove(fan.Id); }
+                }
+                catch (Exception e)
+                {
+                    int count;
+                    lock (_state)
+                    {
+                        _failures[fan.Id] = _failures.GetValueOrDefault(fan.Id) + 1;
+                        count = _releaseFailures[fan.Id] = _releaseFailures.GetValueOrDefault(fan.Id) + 1;
+                    }
+                    if (count <= 3 || count % 60 == 0) Log.Write($"Restitution refusée par {fan.Name} ({fan.Id})", e);
+                }
             }
         }
         if (discovered) FansDiscovered?.Invoke();
@@ -168,7 +182,7 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
             try
             {
                 source.Release(id);
-                lock (_state) _held.Remove(id);
+                lock (_state) { _held.Remove(id); _releaseFailures.Remove(id); }
             }
             catch (Exception e) { Log.Write($"Libération de {id} impossible", e); }
         }

@@ -292,6 +292,62 @@ public sealed class IssueRegressionTests
         finally { dir.Delete(recursive: true); }
     }
 
+    [Fact]
+    public void Diagnostic_reports_already_running_error()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-diag");
+        try
+        {
+            Log.Init(dir.FullName);
+            var report = Path.Combine(dir.FullName, "rapport.txt");
+            var code = Diagnostic.ReportAlreadyRunning(report);
+            Assert.Equal(1, code);
+            var text = File.ReadAllText(report);
+            Assert.Contains("ERREUR", text);
+            Assert.Contains("Quittez HWCTRL", text);
+            Assert.Contains("FIN", text);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void FanEngine_throttles_and_labels_repeated_release_failures()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-rel-log");
+        try
+        {
+            Log.Init(dir.FullName);
+            var config = new AppConfig { Profile = "performance" };
+            var releaseAttempts = 0;
+            var source = new CallbackSource
+            {
+                OnRelease = _ =>
+                {
+                    releaseAttempts++;
+                    throw new InvalidOperationException("release blocked");
+                },
+            };
+            var engine = new FanEngine(source, config);
+            var snap = new Snapshot("", new("CPU", 60, 20, null, null), null, null,
+                [new("fan1", "Fan 1", "MB", 900, 40, false)], []);
+
+            // Prend la main sur le ventilateur puis demande la restitution.
+            engine.Tick(snap, 1, DateTime.UtcNow);
+            config.Fans["fan1"].Mode = FanMode.Auto;
+            for (var i = 0; i < 65; i++)
+                engine.Tick(snap, 1, DateTime.UtcNow);
+
+            Assert.Equal(65, releaseAttempts);
+            var logText = File.ReadAllText(Path.Combine(dir.FullName, "hwctrl.log"));
+            var releaseEntries = logText.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Where(l => l.Contains("Restitution refusée", StringComparison.Ordinal))
+                .ToList();
+            Assert.Equal(4, releaseEntries.Count); // tentatives 1, 2, 3 et 60
+            Assert.DoesNotContain("Commande refusée", logText);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);

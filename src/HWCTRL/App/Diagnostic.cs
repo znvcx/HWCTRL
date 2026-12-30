@@ -22,6 +22,16 @@ static class Diagnostic
         return fansOk && lightsOk ? 0 : 1;
     }
 
+    internal static int ReportAlreadyRunning(string report)
+    {
+        using var w = new StreamWriter(report) { AutoFlush = true };
+        const string message = "ERREUR : HWCTRL est déjà ouvert. Quittez HWCTRL avant de lancer la vérification.";
+        Log.Write($"Diagnostic : {message}");
+        w.WriteLine(message);
+        w.WriteLine("FIN");
+        return 1;
+    }
+
     static string FormatError(Exception e) => $"{e.GetType().Name} (0x{e.HResult:X8})";
 
     static bool Fans(TextWriter w, string data)

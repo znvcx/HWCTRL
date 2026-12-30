@@ -31,9 +31,8 @@ static class Program
             return Elevate(args);
         }
 
-        if (options.Check is { } report) return Diagnostic.Run(report, data);
-
         using var mutex = new Mutex(true, options.Demo ? "HWCTRL.Demo" : "HWCTRL.Main", out var first);
+        if (options.Check is { } report) return first ? Diagnostic.Run(report, data) : Diagnostic.ReportAlreadyRunning(report);
         using var wake = CreateWakeEvent(wakeName);
         if (!first) { wake.Set(); return 0; }
 
