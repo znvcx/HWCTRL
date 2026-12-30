@@ -155,7 +155,7 @@ function editor(f) {
     c.mode === 'auto' && h('p', { class: 'muted' }, f.isGpu ? 'Le pilote graphique règle la vitesse et arrête les ventilateurs au repos.' : 'La carte mère règle la vitesse, selon les réglages du BIOS.'),
     c.mode === 'fixed' && slider('Vitesse', Math.max(floor, c.fixed), Math.max(floor, c.min), 100, ' %', fixed => patchFan(f.id, { fixed })),
     c.mode === 'curve' && source, c.mode === 'curve' && curve(f, c),
-    c.mode === 'curve' && h('p', { class: 'muted small' }, 'Faites glisser les points. Double-clic pour en ajouter ou en retirer un.'),
+    c.mode === 'curve' && h('p', { class: 'muted small' }, 'Faites glisser les points. Double-clic pour en ajouter ou en retirer un. Au clavier : flèches pour déplacer (Maj : de 5 en 5), + pour ajouter, Suppr pour retirer.'),
     c.mode !== 'auto' && slider('Vitesse minimale', Math.max(floor, c.min), floor, 100, ' %', min => {
       const clamped = Math.max(floor, min);
       const raise = c.mode === 'fixed' && clamped > c.fixed;
@@ -218,10 +218,16 @@ function curve(f, c) {
         addEventListener('pointercancel', up);
       };
       const remove = e => { e.stopPropagation(); if (pts.length > 2) { pts.splice(i, 1); draw(); save(); } };
-      const key = e => { const s = e.shiftKey ? 5 : 1, k = { ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, s], ArrowDown: [0, -s] }[e.key]; if (k) { e.preventDefault(); move(i, p.x + k[0], p.y + k[1]); } else if (e.key === 'Delete') remove(e); };
+      // Ajoute au milieu du segment qui suit ce point (qui le précède, pour le dernier).
+      const add = () => {
+        const j = Math.min(i, pts.length - 2), a = pts[j], b = pts[j + 1];
+        if (pts.length >= 12 || b.x - a.x < 2) return;
+        pts.splice(j + 1, 0, { x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2) }); draw(); save();
+      };
+      const key = e => { const s = e.shiftKey ? 5 : 1, k = { ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, s], ArrowDown: [0, -s] }[e.key]; if (k) { e.preventDefault(); move(i, p.x + k[0], p.y + k[1]); } else if (e.key === 'Delete') remove(e); else if (e.key === '+' || e.key === 'Insert') { e.preventDefault(); add(); } };
       const pos = { cx: X(clamp(p.x, x0, x1)), cy: Y(p.y) };
       parts.push(h('circle', { class: 'hit', ...pos, r: 18, onpointerdown: grab, ondblclick: remove }),
-        h('circle', { class: 'pt', ...pos, r: 7, tabindex: 0, role: 'slider', 'aria-label': `Point ${i + 1}`, 'aria-valuenow': p.y, 'aria-valuetext': `${p.x}${unit} : ${p.y} %`, onpointerdown: grab, ondblclick: remove, onkeydown: key }));
+        h('circle', { class: 'pt', ...pos, r: 7, tabindex: 0, role: 'slider', 'data-key': 'pt' + i,'aria-label': `Point ${i + 1}`, 'aria-valuenow': p.y, 'aria-valuetext': `${p.x}${unit} : ${p.y} %`, onpointerdown: grab, ondblclick: remove, onkeydown: key }));
     });
     svg.replaceChildren(...parts);
     if (focus >= 0) svg.querySelectorAll('.pt')[Math.min(focus, pts.length - 1)]?.focus();
