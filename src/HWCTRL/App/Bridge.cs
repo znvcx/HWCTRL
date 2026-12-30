@@ -35,7 +35,11 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             case "profile": SetProfile(Text("name")); return;
             case "test": hardware.Fans.Test(Text("id"), DateTime.UtcNow); return;
             case "light": PatchLight(m["patch"]!.AsObject()); break;
-            case "effect": SetEffect(Text("device"), m["effect"]); break;
+            case "effect":
+                if (m["device"] is not JsonValue device || !device.TryGetValue<string>(out var key) ||
+                    !m.TryGetPropertyValue("effect", out var effect) || (effect is null && key == "")) return;
+                SetEffect(key, effect);
+                break;
             case "zone": ResizeZone(Text("device"), m["zone"]!.GetValue<int>(), m["leds"]!.GetValue<int>()); break;
             case "rescan": backend.Rescan(); return;
             case "identify": light.Identify(Text("device"), m["zone"]!.GetValue<int>()); return;

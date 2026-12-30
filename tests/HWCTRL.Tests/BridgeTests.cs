@@ -137,6 +137,29 @@ public class BridgeTests
     }
 
     [Theory]
+    [InlineData("""{"t":"effect","device":"live"}""")]
+    [InlineData("""{"t":"effect","effect":{"kind":"static"}}""")]
+    [InlineData("""{"t":"effect","device":null,"effect":{"kind":"static"}}""")]
+    [InlineData("""{"t":"effect","device":"","effect":null}""")]
+    public void Incomplete_effect_commands_leave_lighting_unchanged(string message)
+    {
+        using var rig = new Rig();
+        var common = rig.Config.Light.Effect;
+        var own = new EffectConfig { Kind = "breathe" };
+        rig.Config.Light.Overrides["live"] = own;
+        var changed = 0;
+        rig.Bridge.ConfigChanged += () => changed++;
+
+        rig.Bridge.Handle(message);
+
+        Assert.Same(common, rig.Config.Light.Effect);
+        Assert.Same(own, rig.Config.Light.Overrides["live"]);
+        Assert.False(rig.Config.Light.On);
+        Assert.False(rig.Config.Light.Touched);
+        Assert.Equal(0, changed);
+    }
+
+    [Theory]
     [InlineData(-1, 5)]
     [InlineData(999, 20)]
     public async Task Zone_commands_only_resize_live_resizable_zones_within_their_bounds(int leds, int expected)
