@@ -220,6 +220,108 @@ public class BridgeTests
         else Assert.Empty(list);
     }
 
+    [Theory]
+    [InlineData("pas du JSON")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("""{"t":7}""")]
+    [InlineData("""{"t":"fan","id":"cpu-fan"}""")]
+    [InlineData("""{"t":"fan","id":"cpu-fan","patch":[]}""")]
+    [InlineData("""{"t":"fan","id":"cpu-fan","patch":{"mode":"turbo"}}""")]
+    [InlineData("""{"t":"fan","id":"cpu-fan","patch":{"fixed":"vite"}}""")]
+    [InlineData("""{"t":"fan","id":"cpu-fan","patch":{"points":[null]}}""")]
+    [InlineData("""{"t":"light"}""")]
+    [InlineData("""{"t":"effect","device":"live","effect":"static"}""")]
+    [InlineData("""{"t":"zone","device":"live","zone":"3","leds":11}""")]
+    [InlineData("""{"t":"zone","device":"live","zone":3,"leds":11.5}""")]
+    [InlineData("""{"t":"zone","device":"live","zone":3}""")]
+    [InlineData("""{"t":"identify","device":"live"}""")]
+    [InlineData("""{"t":"rivals"}""")]
+    [InlineData("""{"t":"participate","on":1}""")]
+    [InlineData("""{"t":"closeToTray","on":"non"}""")]
+    public void Malformed_messages_are_rejected_without_changing_anything(string message)
+    {
+        using var rig = new Rig();
+        rig.Config.Fans["cpu-fan"] = new FanConfig();
+        var before = JsonSerializer.Serialize(rig.Config, ConfigStore.Json);
+        var changed = 0;
+        rig.Bridge.ConfigChanged += () => changed++;
+
+        // MainForm journalise l'exception : le message est simplement abandonné.
+        Assert.ThrowsAny<Exception>(() => rig.Bridge.Handle(message));
+
+        Assert.Equal(before, JsonSerializer.Serialize(rig.Config, ConfigStore.Json));
+        Assert.True(rig.Telemetry.Current.Ask);
+        Assert.Equal(0, changed);
+    }
+
+    [Theory]
+    [InlineData("""{}""")]
+    [InlineData("""{"t":"inconnu"}""")]
+    [InlineData("""{"t":"autostart","on":true}""")]
+    public void Unknown_commands_and_demo_autostart_are_ignored(string message)
+    {
+        using var rig = new Rig();
+        var before = JsonSerializer.Serialize(rig.Config, ConfigStore.Json);
+        var changed = 0;
+        rig.Bridge.ConfigChanged += () => changed++;
+
+        rig.Bridge.Handle(message);
+
+        Assert.Equal(before, JsonSerializer.Serialize(rig.Config, ConfigStore.Json));
+        Assert.Equal(0, changed);
+    }
+
+    [Theory]
+    [InlineData("""{"t":"profile","name":"turbo"}""")]
+    [InlineData("""{"t":"fan","id":"absent","patch":{"mode":"fixed"}}""")]
+    public void Unknown_profile_or_fan_leaves_config_unchanged(string message)
+    {
+        using var rig = new Rig();
+        rig.Config.Fans["cpu-fan"] = new FanConfig();
+        var before = JsonSerializer.Serialize(rig.Config, ConfigStore.Json);
+
+        rig.Bridge.Handle(message);
+
+        Assert.Equal(before, JsonSerializer.Serialize(rig.Config, ConfigStore.Json));
+    }
+
+    [Fact]
+    public void Curve_patch_is_returned_with_the_field_names_read_by_the_page()
+    {
+        using var rig = new Rig();
+        rig.Config.Fans["cpu-fan"] = new FanConfig();
+        rig.Bridge.Handle("""{"t":"fan","id":"cpu-fan","patch":{"mode":"curve","source":"cpu.load","pump":true,"points":[{"x":80,"y":150},{"x":-10,"y":20}]}}""");
+
+        var config = Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config");
+        var fan = config.GetProperty("fans").GetProperty("cpu-fan");
+        Assert.Equal("curve", fan.GetProperty("mode").GetString());
+        Assert.Equal("cpu.load", fan.GetProperty("source").GetString());
+        Assert.True(fan.GetProperty("pump").GetBoolean());
+        Assert.False(fan.GetProperty("seen").GetBoolean());
+        Assert.Equal(new[] { (0d, 20d), (80d, 100d) },
+            fan.GetProperty("points").EnumerateArray().Select(p => (p.GetProperty("x").GetDouble(), p.GetProperty("y").GetDouble())));
+        Assert.Equal("curve", config.GetProperty("customFans").GetProperty("cpu-fan").GetProperty("mode").GetString());
+    }
+
+    [Fact]
+    public void Page_and_rescan_commands_and_telemetry_fields()
+    {
+        using var rig = new Rig();
+        var rescans = 0;
+        rig.Backend.Changed += () => rescans++;
+
+        rig.Bridge.Handle("""{"t":"page","page":"system"}""");
+        rig.Bridge.Handle("""{"t":"rescan"}""");
+
+        Assert.Equal("system", rig.Bridge.Page);
+        Assert.Equal(1, rescans);
+        var telemetry = Read(rig.Bridge.TelemetryMessage(), "telemetry");
+        Assert.True(telemetry.GetProperty("available").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, telemetry.GetProperty("lastSentAt").ValueKind);
+        Assert.False(string.IsNullOrEmpty(telemetry.GetProperty("version").GetString()));
+    }
+
     static JsonElement Read(string json, string type)
     {
         using var document = JsonDocument.Parse(json);
