@@ -35,7 +35,7 @@ $tmp = "$cache\openrgb"; if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force 
 New-Item -ItemType Directory -Force $tmp, "$out\engine" | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tmp; if ($LASTEXITCODE) { throw 'Extraction impossible' }
 Move-Item (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName "$out\engine\OpenRGB"
-Copy-Item "$root\LICENCES.md", "$root\README.md" $out
+Copy-Item "$root\LICENSE", "$root\LICENCES.md", "$root\README.md" $out
 if (-not $NoZip) {
     $zipOut = [IO.Path]::GetFullPath((Join-Path $dist "$Name.zip"))
     if (Test-Path -LiteralPath $zipOut) { Remove-Item -LiteralPath $zipOut -ErrorAction SilentlyContinue }
