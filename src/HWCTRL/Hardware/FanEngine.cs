@@ -88,7 +88,12 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
                 try
                 {
                     if (duty is { } d) { _held.Add(fan.Id); source.SetDuty(fan.Id, d); _failures.Remove(fan.Id); }
-                    else if (_held.Remove(fan.Id)) { Regulator(fan.Id).Reset(); source.Release(fan.Id); }
+                    else if (_held.Contains(fan.Id))
+                    {
+                        Regulator(fan.Id).Reset();
+                        source.Release(fan.Id);
+                        _held.Remove(fan.Id);
+                    }
                 }
                 catch (Exception e)
                 {

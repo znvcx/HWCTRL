@@ -13,8 +13,14 @@ public class FanTests
         public void Open() { }
         public Snapshot Read() => Snapshot.Empty;
         public string? Broken;
+        public bool FailRelease;
         public void SetDuty(string id, double p) { if (id == Broken) throw new InvalidOperationException(); Duties[id] = p; }
-        public void Release(string id) { Duties.Remove(id); Released.Add(id); }
+        public void Release(string id)
+        {
+            if (FailRelease) throw new InvalidOperationException();
+            Duties.Remove(id);
+            Released.Add(id);
+        }
         public void Dispose() { }
     }
 
@@ -72,6 +78,24 @@ public class FanTests
         Assert.True(src.Duties.ContainsKey("a"));
         e.Tick(Snap(null, null, Fan()), 1, Now);
         Assert.Equal(["a"], src.Released);
+    }
+
+    [Fact]
+    public void Failed_bios_release_is_retried_while_sensor_is_missing()
+    {
+        var (src, cfg) = (new FakeSource(), new AppConfig());
+        cfg.Fans["a"] = new() { Mode = FanMode.Curve, Source = "cpu.temp" };
+        var e = new FanEngine(src, cfg);
+        e.Tick(Snap(60, null, Fan()), 1, Now);
+
+        src.FailRelease = true;
+        e.Tick(Snap(null, null, Fan()), 1, Now.AddSeconds(1));
+        Assert.True(src.Duties.ContainsKey("a"));
+
+        src.FailRelease = false;
+        e.Tick(Snap(null, null, Fan()), 1, Now.AddSeconds(2));
+        Assert.Equal(["a"], src.Released);
+        Assert.Empty(src.Duties);
     }
 
     [Fact]
