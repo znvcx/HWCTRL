@@ -29,5 +29,6 @@ Copy-Item "$root\LICENCES.md", "$root\README.md" $out
 if (-not $NoZip) {
     Remove-Item "$root\dist\$Name.zip" -ErrorAction SilentlyContinue
     & "$env:SystemRoot\System32\tar.exe" -a -cf "$root\dist\$Name.zip" -C "$root\dist" $Name
+    if ($LASTEXITCODE) { throw "Création de l'archive ZIP impossible" }
 }
 '{0:N0} Mo dans {1}' -f ((Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), $out
