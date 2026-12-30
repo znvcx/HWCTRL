@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using HwCtrl.Core;
 using HwCtrl.Hardware;
@@ -22,13 +23,18 @@ static class Program
         if (options.WatchPid is { } pid) return Watchdog.Run(pid, data);
 
         ApplicationConfiguration.Initialize();
-        // L'accès aux sondes et aux ventilateurs exige les droits administrateur.
-        if (!options.Demo && !options.NoElevate && !IsAdmin()) return Elevate(args);
+        var wakeName = options.Demo ? "HWCTRL.Demo.Show" : "HWCTRL.Main.Show";
+        // L'accès aux sondes et aux ventilateurs exige les droits administrateur, mais réveiller l'instance déjà ouverte non.
+        if (!options.Demo && !options.NoElevate && !IsAdmin())
+        {
+            if (TrySignalExisting(wakeName)) return 0;
+            return Elevate(args);
+        }
 
         if (options.Check is { } report) return Diagnostic.Run(report, data);
 
         using var mutex = new Mutex(true, options.Demo ? "HWCTRL.Demo" : "HWCTRL.Main", out var first);
-        using var wake = new EventWaitHandle(false, EventResetMode.AutoReset, options.Demo ? "HWCTRL.Demo.Show" : "HWCTRL.Main.Show");
+        using var wake = CreateWakeEvent(wakeName);
         if (!first) { wake.Set(); return 0; }
 
         var store = new ConfigStore(data);
@@ -64,6 +70,37 @@ static class Program
     {
         using var id = WindowsIdentity.GetCurrent();
         return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    static bool TrySignalExisting(string name)
+    {
+        try
+        {
+            if (!EventWaitHandleAcl.TryOpenExisting(name, EventWaitHandleRights.Modify, out var existing)) return false;
+            using (existing) { existing.Set(); return true; }
+        }
+        catch (UnauthorizedAccessException e) { Log.Write("Réveil de l'instance existante refusé", e); return false; }
+    }
+
+    static EventWaitHandle CreateWakeEvent(string name)
+    {
+        try
+        {
+            using var id = WindowsIdentity.GetCurrent();
+            var userSid = id.User?.Value;
+            if (userSid is not null)
+            {
+                var security = new EventWaitHandleSecurity();
+                // Autorise le même utilisateur non élevé (niveau Medium) à signaler le réveil de la fenêtre.
+                security.SetSecurityDescriptorSddlForm($"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{userSid})S:(ML;;NW;;;ME)");
+                return EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, name, out _, security);
+            }
+        }
+        catch (Exception e) when (e is PlatformNotSupportedException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Log.Write("Droits de l'événement de réveil par défaut utilisés", e);
+        }
+        return new EventWaitHandle(false, EventResetMode.AutoReset, name);
     }
 
     static int Elevate(string[] args)

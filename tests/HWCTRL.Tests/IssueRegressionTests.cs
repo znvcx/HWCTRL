@@ -267,6 +267,31 @@ public sealed class IssueRegressionTests
         finally { dir.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task Telemetry_reports_write_error_and_allows_continuing_for_session()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-tel-err");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "participation.json"));
+            using var telemetry = new Telemetry(dir.FullName, "https://example.invalid/ping");
+            var changed = 0;
+            telemetry.Changed += () => changed++;
+
+            await telemetry.Set(true);
+
+            Assert.True(telemetry.Current.Ask);
+            Assert.NotNull(telemetry.Current.Error);
+            Assert.Equal(1, changed);
+
+            telemetry.DismissForSession();
+
+            Assert.False(telemetry.Current.Ask);
+            Assert.Equal(2, changed);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);

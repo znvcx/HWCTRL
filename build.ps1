@@ -26,7 +26,13 @@ New-Item -ItemType Directory -Force $cache | Out-Null
 if (-not (Test-Path $zip)) { & curl.exe -fsSL -o $zip $url; if ($LASTEXITCODE) { throw 'Téléchargement d''OpenRGB impossible' } }
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "Empreinte d'OpenRGB inattendue : supprimez $zip et recommencez" }
 
-if (Get-Process HWCTRL -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path -like "$out\*" }) { if ($Name -eq 'HWCTRL') { throw 'HWCTRL est ouvert : quittez-le depuis la zone de notification, ou choisissez un autre dossier avec -Name' } }
+$runningInOut = Get-Process HWCTRL -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.Path) { $_.Path.StartsWith($out + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) }
+    else { $Name -eq 'HWCTRL' }
+}
+if ($runningInOut) {
+    throw "HWCTRL est ouvert dans '$out' : quittez-le depuis la zone de notification, ou choisissez un autre dossier avec -Name"
+}
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 & $dotnet publish "$root\src\HWCTRL" -c Release -r win-x64 --self-contained true -o $out -v q --nologo -p:DebugType=none
 if ($LASTEXITCODE) { throw 'La compilation a échoué' }
@@ -35,6 +41,7 @@ $tmp = "$cache\openrgb"; if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force 
 New-Item -ItemType Directory -Force $tmp, "$out\engine" | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tmp; if ($LASTEXITCODE) { throw 'Extraction impossible' }
 Move-Item (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName "$out\engine\OpenRGB"
+Copy-Item "$root\docs\licenses\GPL-2.0.txt" "$out\engine\OpenRGB\LICENSE.GPL-2.0.txt"
 Copy-Item "$root\LICENSE", "$root\LICENCES.md", "$root\README.md" $out
 if (-not $NoZip) {
     $zipOut = [IO.Path]::GetFullPath((Join-Path $dist "$Name.zip"))

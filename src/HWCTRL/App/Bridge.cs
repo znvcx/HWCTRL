@@ -18,6 +18,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     bool _disposed;
     bool? _autostart;
     string? _autostartError;
+    readonly bool _pawnIoInstalled = demo || SystemIntegration.PawnIoInstalled;
 
     public string Page { get; private set; } = "overview";
     public event Action? ConfigChanged;
@@ -45,6 +46,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             case "identify": light.Identify(Text("device"), m["zone"]!.GetValue<int>()); return;
             case "rivals": if (m["on"]!.GetValue<bool>()) rivals.Restore(); else rivals.Disable(); return;
             case "participate": _ = telemetry.Set(m["on"]!.GetValue<bool>()); return;
+            case "participateDismiss": telemetry.DismissForSession(); return;
             case "figures": SystemIntegration.OpenFiguresPage(); return;
             case "pawnio": SystemIntegration.OpenPawnIoPage(); return;
             case "closeToTray": lock (config.Sync) config.CloseToTray = m["on"]!.GetValue<bool>(); break;
@@ -105,13 +107,15 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             if (!double.IsFinite(value)) throw new FormatException("Luminosité invalide");
             brightness = Math.Clamp(value, 0, 100);
         }
+        bool shouldTouch;
         lock (config.Sync)
         {
             var l = config.Light;
             if (on is { } v) l.On = v;
             if (brightness is { } b) l.Brightness = b;
+            shouldTouch = on is not null || l.Touched;
         }
-        Touch();
+        if (shouldTouch) Touch();
     }
 
     void SetEffect(string device, JsonNode? effect)
@@ -168,7 +172,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
                 else _autostartError = "Impossible de vérifier la tâche de démarrage automatique. Vérifiez le Planificateur de tâches Windows.";
             }
         }
-        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart ?? false, autostartError = _autostartError, demo, pawnio = SystemIntegration.PawnIoInstalled }, Json);
+        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart ?? false, autostartError = _autostartError, demo, pawnio = _pawnIoInstalled }, Json);
     }
 
     public string DevicesMessage() => JsonSerializer.Serialize(new { t = "devices", state = backend.State, devices = backend.Devices }, Json);
@@ -176,13 +180,13 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     public string RivalsMessage()
     {
         int suspended; lock (config.Sync) suspended = config.Light.Suspended.Count;
-        return JsonSerializer.Serialize(new { t = "rivals", list = rivals.Active, busy = rivals.Busy, suspended }, Json);
+        return JsonSerializer.Serialize(new { t = "rivals", list = rivals.Active, busy = rivals.Busy, suspended, error = rivals.LastError }, Json);
     }
 
     public string TelemetryMessage()
     {
         var s = telemetry.Current;
-        return JsonSerializer.Serialize(new { t = "telemetry", s.Available, s.Ask, s.Enabled, s.LastSentAt, s.Version }, Json);
+        return JsonSerializer.Serialize(new { t = "telemetry", s.Available, s.Ask, s.Enabled, s.LastSentAt, s.Version, s.Error }, Json);
     }
 
     public string CatalogMessage() => JsonSerializer.Serialize(Catalog.ToMessage(), Json);

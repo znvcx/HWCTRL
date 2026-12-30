@@ -82,6 +82,7 @@ public sealed class AppConfig
     public Dictionary<string, FanConfig>? CustomFans { get; set; }
     public LightConfig Light { get; set; } = new();
     public bool CloseToTray { get; set; } = true;
+    public bool TrayHintShown { get; set; }
 
     [JsonIgnore] public object Sync { get; } = new();
 

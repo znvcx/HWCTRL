@@ -34,6 +34,7 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
 
     public IReadOnlyList<Rival> Active { get; private set; } = [];
     public bool Busy { get; private set; }
+    public string? LastError { get; private set; }
     public event Action? Changed;
     /// <summary>Un concurrent a disparu : le moteur doit relire l'état réel des LED.</summary>
     public event Action? Cleared;
@@ -73,19 +74,23 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
         }
         var ids = Detect().Where(r => r.Fix).Select(r => r.Id).ToHashSet();
         var targets = Catalog.Where(k => ids.Contains(k.Id)).ToList();
+        var failed = new List<string>();
         foreach (var k in targets)
         {
             var start = StartType(k.Service!);
             if (start is null) continue;
             // 4 = déjà désactivé : on garde le réglage d'origine noté la première fois.
             if (start != 4) Remember(k.Service!, start.Value);
-            Sc("config", k.Service!, "start=", "disabled");
-            Sc("stop", k.Service!);
+            var cfgOk = Sc(false, "config", k.Service!, "start=", "disabled");
+            var stopOk = Sc(true, "stop", k.Service!);
+            if (!cfgOk || !stopOk) failed.Add(k.Name);
         }
         if (ids.Contains(Ambient)) { Remember(Ambient, 1); SetAmbient(1, 0); }
         var names = targets.SelectMany(k => k.Processes).ToHashSet(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < 20 && Leftovers(names, false) > 0; i++) Thread.Sleep(250);
         if (Leftovers(names, true) > 0) Thread.Sleep(500);
+        if (failed.Count > 0)
+            LastError = $"Impossible de désactiver {string.Join(", ", failed)}. Le service est peut-être protégé ou n'a pas répondu à temps : fermez le programme ou désactivez son service dans services.msc.";
     });
 
     public void Restore() => Run("Rétablissement des programmes", () =>
@@ -99,6 +104,7 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
             return;
         }
         Dictionary<string, int> saved; lock (config.Sync) saved = new(config.Light.Suspended);
+        var failed = new List<string>();
         foreach (var (name, start) in saved)
         {
             bool ok;
@@ -107,11 +113,14 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
             else if (Catalog.All(k => k.Service != name)) ok = true;
             else
             {
-                ok = Sc("config", name, "start=", start == 2 ? "auto" : "demand");
-                if (ok && start == 2) Sc("start", name);
+                ok = Sc(false, "config", name, "start=", start == 2 ? "auto" : "demand");
+                if (ok && start == 2) ok = Sc(false, "start", name);
             }
             if (ok) lock (config.Sync) config.Light.Suspended.Remove(name);
+            else failed.Add(Catalog.FirstOrDefault(k => k.Service == name)?.Name ?? name);
         }
+        if (failed.Count > 0)
+            LastError = $"Impossible de réactiver {string.Join(", ", failed)}. Vérifiez ou redémarrez le service dans services.msc.";
     });
 
     void Run(string what, Action action) => Task.Run(() =>
@@ -119,8 +128,14 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
         lock (_work)
         {
             if (_disposed) return;
+            LastError = null;
             Busy = true; Changed?.Invoke();
-            try { action(); } catch (Exception e) { Log.Write(what, e); }
+            try { action(); }
+            catch (Exception e)
+            {
+                Log.Write(what, e);
+                LastError ??= $"{what} : échec ({e.Message}).";
+            }
             Busy = false;
             if (!_disposed) Refresh();
             Changed?.Invoke();
@@ -158,16 +173,16 @@ public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) 
         return n;
     }
 
-    static bool Sc(params string[] args)
+    static bool Sc(bool ignoreStopped, params string[] args)
     {
         var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe")) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in args) info.ArgumentList.Add(a);
         using var p = Process.Start(info)!;
         var exited = p.WaitForExit(10000);
         if (!exited) try { p.Kill(); } catch { }
-        var ok = exited && p.ExitCode == 0;
         // 1062 : le service était déjà arrêté.
-        if (!ok && !(exited && p.ExitCode == 1062)) Log.Write($"sc {string.Join(' ', args)} : {(exited ? $"code {p.ExitCode}" : "délai d'attente dépassé (10 s)")}");
+        var ok = exited && (p.ExitCode == 0 || (ignoreStopped && p.ExitCode == 1062));
+        if (!ok) Log.Write($"sc {string.Join(' ', args)} : {(exited ? $"code {p.ExitCode}" : "délai d'attente dépassé (10 s)")}");
         return ok;
     }
 

@@ -18,7 +18,7 @@ public sealed class Telemetry : IDisposable
 
     /// <summary>Réponse enregistrée. Absente ou illisible : la question n'a pas encore été posée.</summary>
     sealed record State(bool Enabled, string? Instance = null, DateTime? LastSentAt = null, string? Forget = null, DateTime? ForgetUntil = null);
-    public sealed record Status(bool Available, bool Ask, bool Enabled, DateTime? LastSentAt, string Version);
+    public sealed record Status(bool Available, bool Ask, bool Enabled, DateTime? LastSentAt, string Version, string? Error = null);
 
     readonly string _directory;
     readonly string _url;
@@ -26,6 +26,8 @@ public sealed class Telemetry : IDisposable
     readonly HttpClient _http;
     readonly SemaphoreSlim _sending = new(1, 1);
     readonly object _gate = new();
+    string? _writeError;
+    bool _dismissed;
     System.Threading.Timer? _timer;
 
     public Telemetry(string directory, string url) : this(directory, url, null) { }
@@ -54,24 +56,49 @@ public sealed class Telemetry : IDisposable
 
     public Status Current
     {
-        get { var s = Load(); return new(_url != "", _url != "" && s is null, s?.Enabled ?? false, s?.LastSentAt, Version); }
+        get
+        {
+            var s = Load();
+            string? error;
+            bool dismissed;
+            lock (_gate) (error, dismissed) = (_writeError, _dismissed);
+            return new(_url != "", _url != "" && s is null && !dismissed, s?.Enabled ?? false, s?.LastSentAt, Version, error);
+        }
+    }
+
+    /// <summary>Ferme la question pour la session en cours sans écrire sur le disque.</summary>
+    public void DismissForSession()
+    {
+        lock (_gate) _dismissed = true;
+        Changed?.Invoke();
     }
 
     /// <summary>Enregistre la réponse, puis envoie ou retire en arrière-plan.</summary>
     public Task Set(bool enabled)
     {
+        bool saved = false;
         lock (_gate)
         {
-            var s = Load();
-            if (enabled && s?.Enabled != true) Save(new(true, s?.Forget ?? Guid.NewGuid().ToString()));
-            else if (!enabled)
+            try
             {
-                var forget = s?.Instance ?? s?.Forget;
-                Save(new(false, Forget: forget, ForgetUntil: forget is null ? null : s!.ForgetUntil ?? DateTime.UtcNow + Silence));
+                var s = Load();
+                if (enabled && s?.Enabled != true) Save(new(true, s?.Forget ?? Guid.NewGuid().ToString()));
+                else if (!enabled)
+                {
+                    var forget = s?.Instance ?? s?.Forget;
+                    Save(new(false, Forget: forget, ForgetUntil: forget is null ? null : s!.ForgetUntil ?? DateTime.UtcNow + Silence));
+                }
+                _writeError = null;
+                saved = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log.Write("Enregistrement de la participation impossible", e);
+                _writeError = "Impossible d'enregistrer votre choix sur ce PC. Vérifiez les droits du dossier de configuration, ou continuez sans l'enregistrer pour cette session.";
             }
         }
         Changed?.Invoke();
-        return Task.Run(Sync);
+        return saved ? Task.Run(Sync) : Task.CompletedTask;
     }
 
     public void Start() => _timer = new(_ => _ = Sync(), null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(1));

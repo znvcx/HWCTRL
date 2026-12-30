@@ -54,7 +54,7 @@ sealed partial class MainForm : Form
         SystemEvents.SessionEnding += OnSessionEnding;
         _wake = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) => Post(Restore), null, -1, false);
         _ = Handle;
-        if (!_startHidden) _ = InitWeb();
+        if (!_startHidden) Post(() => _ = InitWeb());
     }
 
     void BuildTray()
@@ -185,8 +185,10 @@ sealed partial class MainForm : Form
 
     void Restore()
     {
+        if (IsDisposed || _quit) return;
         _startHidden = false;
         _ = InitWeb();
+        if (IsDisposed || _quit) return;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
@@ -205,7 +207,19 @@ sealed partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_quit && e.CloseReason == CloseReason.UserClosing && _config.CloseToTray) { e.Cancel = true; Hide(); return; }
+        if (!_quit && e.CloseReason == CloseReason.UserClosing && _config.CloseToTray)
+        {
+            e.Cancel = true;
+            Hide();
+            bool showHint;
+            lock (_config.Sync) { showHint = !_config.TrayHintShown; _config.TrayHintShown = true; }
+            if (showHint)
+            {
+                _bridge.Persist();
+                _tray.ShowBalloonTip(5000, "HWCTRL reste actif", "Cliquez sur l'icône près de l'horloge pour rouvrir la fenêtre, ou faites un clic droit pour quitter.", ToolTipIcon.Info);
+            }
+            return;
+        }
         base.OnFormClosing(e);
     }
 

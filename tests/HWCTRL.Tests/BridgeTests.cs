@@ -69,7 +69,7 @@ public class BridgeTests
         Assert.True(message.GetProperty("demo").GetBoolean());
         Assert.False(message.GetProperty("autostart").GetBoolean());
         Assert.Equal(JsonValueKind.Null, message.GetProperty("autostartError").ValueKind);
-        Assert.Equal(SystemIntegration.PawnIoInstalled, message.GetProperty("pawnio").GetBoolean());
+        Assert.True(message.GetProperty("pawnio").GetBoolean());
         var config = message.GetProperty("config");
         Assert.False(config.GetProperty("closeToTray").GetBoolean());
         Assert.Equal("custom", config.GetProperty("profile").GetString());
@@ -119,6 +119,20 @@ public class BridgeTests
         rig.Bridge.Handle("""{"t":"effect","device":"live","effect":null}""");
         light = Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config").GetProperty("light");
         Assert.Empty(light.GetProperty("overrides").EnumerateObject());
+    }
+
+    [Fact]
+    public void Adjusting_brightness_before_touch_does_not_take_over_leds()
+    {
+        using var rig = new Rig();
+        rig.Bridge.Handle("""{"t":"light","patch":{"brightness":42}}""");
+        Assert.Equal(42, rig.Config.Light.Brightness);
+        Assert.False(rig.Config.Light.Touched);
+        Assert.False(rig.Config.Light.On);
+
+        rig.Bridge.Handle("""{"t":"light","patch":{"on":true}}""");
+        Assert.True(rig.Config.Light.Touched);
+        Assert.True(rig.Config.Light.On);
     }
 
     [Fact]
@@ -206,6 +220,7 @@ public class BridgeTests
         var message = Read(await changed.Task.WaitAsync(TimeSpan.FromSeconds(3)), "rivals");
         Assert.False(message.GetProperty("busy").GetBoolean());
         Assert.Equal(suspended, message.GetProperty("suspended").GetInt32());
+        Assert.Equal(JsonValueKind.Null, message.GetProperty("error").ValueKind);
         var list = message.GetProperty("list").EnumerateArray();
         if (on)
         {

@@ -3,7 +3,7 @@ const PAGES = { overview: 'Vue d’ensemble', fans: 'Ventilation', light: 'Lumi�
 let PROFILES = [], PROFILE_HINTS = {}, SOURCES = [], EFFECTS = {};
 const TYPES = { Motherboard: 'Carte mère', Dram: 'Mémoire', Gpu: 'Carte graphique', Cooler: 'Refroidissement', Ledstrip: 'Bande LED', Keyboard: 'Clavier', Mouse: 'Souris', Mousemat: 'Tapis', Headset: 'Casque' };
 
-const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 }, telemetry: null };
+const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0, error: null }, telemetry: null };
 let live = [], onLeds = null, dragging = false, stale = false;
 const main = document.getElementById('main');
 const hasFocus = () => !!main.querySelector('input:focus, select:focus');
@@ -46,7 +46,7 @@ function patchFan(id, patch, redraw) {
 }
 
 const pawnioBanner = () => h('div', { class: 'note row between' },
-  h('span', {}, 'Il manque le pilote PawnIO. Sans lui, les ventilateurs de la carte mère, la température du processeur et la mémoire RGB restent inaccessibles. Installez-le puis relancez HWCTRL.'),
+  h('span', {}, 'Il manque le pilote PawnIO. Sans lui, les ventilateurs de la carte mère, la température du processeur et la mémoire RGB restent inaccessibles. Installez-le, puis quittez HWCTRL par l’icône près de l’horloge (Quitter) et relancez-le.'),
   h('button', { class: 'btn', 'data-key': 'pawnio', onclick: () => send({ t: 'pawnio' }) }, 'Ouvrir pawnio.eu'));
 
 /* ---------- Vue d'ensemble ---------- */
@@ -99,8 +99,13 @@ function history() {
     for (let v = lo; v <= hi; v += lo + 60 < hi ? 20 : 10) parts.push(h('line', { class: 'grid', x1: L, x2: w - R, y1: y(v), y2: y(v) }), h('text', { x: L - 8, y: y(v) + 4, 'text-anchor': 'end' }, v + '°'));
     parts.push(h('text', { x: L, y: H - 8 }, `il y a ${minutes} min`), h('text', { x: w - R, y: H - 8, 'text-anchor': 'end' }, 'maintenant'));
     for (const k of ['gpu', 'cpu']) {
-      let d = '', pen = 'M';
-      for (const p of S.history) { if (p[k] === null || p.t < now - span) { pen = 'M'; continue; } d += `${pen}${x(p.t).toFixed(1)} ${y(p[k]).toFixed(1)}`; pen = 'L'; }
+      let d = '', pen = 'M', prevT = -Infinity;
+      for (const p of S.history) {
+        if (p[k] === null || p.t < now - span) { pen = 'M'; prevT = -Infinity; continue; }
+        if (p.t - prevT > 5) pen = 'M';
+        d += `${pen}${x(p.t).toFixed(1)} ${y(p[k]).toFixed(1)}`;
+        pen = 'L'; prevT = p.t;
+      }
       parts.push(h('path', { d, fill: 'none', stroke: `var(--${k})`, 'stroke-width': 2, 'stroke-linejoin': 'round' }));
     }
     const near = at === null || !S.history.length ? null : S.history.reduce((a, p) => Math.abs(x(p.t) - at) < Math.abs(x(a.t) - at) ? p : a, S.history[0]);
@@ -241,12 +246,13 @@ function curve(f, c) {
 function rivalsNote() {
   const r = S.rivals, fix = r.list.filter(x => x.fix);
   if (r.busy) return h('p', { class: 'note' }, 'Changement en cours, puis nouvelle recherche des appareils…');
-  if (!r.list.length) return null;
-  return h('div', { class: 'note row between' },
+  if (!r.list.length) return r.error ? h('p', { class: 'note' }, r.error) : null;
+  const box = h('div', { class: 'note row between' },
     h('div', { class: 'grow' }, h('strong', {}, r.list.length > 1 ? 'D’autres programmes commandent ces LED' : 'Un autre programme commande ces LED'),
       h('ul', {}, r.list.map(x => h('li', {}, x.name, x.advice && ` : ${x.advice}`))),
       h('p', { class: 'muted small' }, 'Ils effacent les couleurs choisies ici, surtout sur la mémoire. Vous pourrez les réactiver depuis la page Matériel.')),
     fix.length > 0 && h('button', { class: 'btn', 'data-key': 'rivals-off', onclick: () => send({ t: 'rivals', on: false }) }, fix.length > 1 ? 'Les désactiver' : 'Le désactiver'));
+  return r.error ? h('div', { class: 'stack' }, h('p', { class: 'note' }, r.error), box) : box;
 }
 
 function light() {
@@ -285,7 +291,7 @@ function light() {
     SOURCES.filter(s => s[0].endsWith(kind)).map(([v, n]) => h('option', { value: v, selected: v === fx.source }, n))));
   return [head, rivalsNote(),
     h('section', { class: 'stage', 'aria-label': 'Aperçu en direct' }, stage.map(s => h('div', {}, h('span', { class: 'small' }, s.d.zones.length > 1 ? s.z.name : s.d.name), s.canvas,
-      h('button', { class: 'btn', 'data-key': `identify-${s.d.key}-${s.z.index}`, disabled: !l.on, title: 'Fait clignoter cette partie en blanc pendant 6 secondes', 'aria-label': `Repérer ${s.d.zones.length > 1 ? s.z.name : s.d.name}`, onclick: () => send({ t: 'identify', device: s.d.key, zone: s.z.index }) }, 'Repérer')))),
+      h('button', { class: 'btn', 'data-key': `identify-${s.d.key}-${s.z.index}`, disabled: !l.on, title: l.on ? 'Fait clignoter cette partie en blanc pendant 6 secondes' : 'Allumez la lumière pour repérer les zones', 'aria-label': `Repérer ${s.d.zones.length > 1 ? s.z.name : s.d.name}`, onclick: () => send({ t: 'identify', device: s.d.key, zone: s.z.index }) }, 'Repérer')))),
     driven.length > 1 && h('div', { class: 'row' }, segmented('Appareil', [['', 'Tous les appareils'], ...driven.map(d => [d.key, TYPES[d.type] ?? d.name])], S.target, k => { S.target = k; render(); }),
       S.target && (own ? h('button', { class: 'btn', 'data-key': 'fx-common', onclick: () => { queue.delete('fx' + S.target); delete l.overrides[S.target]; send({ t: 'effect', device: S.target, effect: null }); render(); } }, 'Suivre l’effet commun') : h('span', { class: 'muted small' }, 'Suit l’effet commun. Choisissez-en un autre pour l’en détacher.'))),
     h('section', { class: 'effects', 'aria-label': 'Effets' }, tiles.map(t => h('button', { class: 'effect', 'aria-pressed': String(l.on && fx.kind === t.kind), 'data-key': t.kind, onclick: () => {
@@ -316,9 +322,14 @@ function system() {
       h('section', { class: 'stack' }, h('div', { class: 'row between' }, h('h2', {}, 'Appareils lumineux'), h('button', { class: 'btn', 'data-key': 'rescan', disabled: S.state === 'starting', onclick: () => send({ t: 'rescan' }) }, S.state === 'starting' ? 'Recherche…' : 'Chercher à nouveau')),
         S.devices.length ? h('table', {}, h('tbody', {}, S.devices.map(d => h('tr', {}, h('td', {}, d.name), h('td', { class: 'muted' }, d.live ? `${d.zones.reduce((a, z) => a + z.leds, 0)} LED` : 'Non pilotable en direct'))))) : h('p', { class: 'muted' }, noDevice)),
       headers.length > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Longueur des prises ARGB'), h('p', { class: 'muted small' }, 'La carte mère ne sait pas combien de LED y sont branchées. Augmentez jusqu’à ce que la dernière s’allume.'),
+        !S.config.light.on && h('div', { class: 'note row between' },
+          h('span', {}, 'La lumière est éteinte : rien ne s’allumera pendant le réglage.'),
+          h('button', { class: 'btn', 'data-key': 'argb-light-on', onclick: () => { S.config.light.on = true; send({ t: 'light', patch: { on: true } }); render(); } }, 'Allumer la lumière')),
         h('table', {}, h('tbody', {}, headers.map(([d, z]) => h('tr', {}, h('td', {}, z.name), h('td', {}, h('input', { class: 'count num', type: 'number', min: z.min, max: z.max, value: z.leds, 'aria-label': `Nombre de LED, ${z.name}`, 'data-key': d.key + z.index, onchange: e => send({ t: 'zone', device: d.key, zone: z.index, leds: Math.min(z.max, Math.max(z.min, Math.round(+e.target.value) || 0)) }) }))))))),
-      S.rivals.suspended > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Programmes désactivés'), h('p', { class: 'muted small' }, 'HWCTRL a désactivé d’autres programmes d’éclairage pour garder la main sur les LED.'),
-        h('button', { class: 'btn', 'data-key': 'rivals-on', disabled: S.rivals.busy, onclick: () => send({ t: 'rivals', on: true }) }, 'Les réactiver')),
+      (S.rivals.suspended > 0 || S.rivals.error) && h('section', { class: 'stack' }, h('h2', {}, 'Programmes désactivés'),
+        S.rivals.suspended > 0 && h('p', { class: 'muted small' }, 'HWCTRL a désactivé d’autres programmes d’éclairage pour garder la main sur les LED.'),
+        S.rivals.error && h('p', { class: 'note' }, S.rivals.error),
+        S.rivals.suspended > 0 && h('button', { class: 'btn', 'data-key': 'rivals-on', disabled: S.rivals.busy, onclick: () => send({ t: 'rivals', on: true }) }, 'Les réactiver')),
       h('section', { class: 'stack' }, h('h2', {}, 'Programme'),
         toggle('Démarrer avec Windows', S.demo ? 'Désactivé en mode démonstration.' : 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on }), S.demo),
         S.autostartError && h('p', { class: 'note' }, S.autostartError),
@@ -346,7 +357,11 @@ function question() {
     h('p', {}, h('strong', {}, 'Ça ne révèle pas grand-chose.'), ' Ni votre nom, ni vos composants, ni vos températures.'),
     h('p', {}, h('strong', {}, 'C’est utile à la communauté.'), ' On voit que le projet sert vraiment, et quelles versions sont encore installées.'),
     h('p', {}, h('strong', {}, 'Vous pouvez arrêter à tout moment'), ' dans la page Matériel. Votre installation est alors retirée des chiffres.'),
-    h('div', { class: 'row' }, h('button', { class: 'btn main', 'data-key': 'yes', onclick: answer(true) }, 'Oui, participer'), h('button', { class: 'btn', 'data-key': 'no', onclick: answer(false) }, 'Non merci')),
+    S.telemetry.error && h('p', { class: 'note' }, S.telemetry.error),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn main', 'data-key': 'yes', onclick: answer(true) }, 'Oui, participer'),
+      h('button', { class: 'btn', 'data-key': 'no', onclick: answer(false) }, 'Non merci'),
+      S.telemetry.error && h('button', { class: 'btn', 'data-key': 'dismiss-question', onclick: () => send({ t: 'participateDismiss' }) }, 'Continuer pour cette session')),
     privacy())];
 }
 
@@ -360,6 +375,7 @@ function participation() {
 
 /* ---------- Affichage ---------- */
 const VIEWS = { overview, fans, light, system };
+let lastAskError = null;
 function render() {
   if (!S.config || !S.telemetry) return;
   if (dragging) { stale = true; return; }
@@ -367,12 +383,15 @@ function render() {
   const focus = document.activeElement?.dataset?.key, scroll = main.scrollTop;
   live = []; onLeds = null;
   const ask = S.telemetry.ask, entering = ask && !document.body.classList.contains('asking');
+  const askError = S.telemetry.error ?? null;
   document.body.classList.toggle('asking', ask);
   if (ask) {
-    if (!entering) return; // déjà à l'écran : les mesures qui arrivent ne la redessinent pas
+    if (!entering && askError === lastAskError) return; // déjà à l'écran : les mesures qui arrivent ne la redessinent pas
+    lastAskError = askError;
     main.replaceChildren(...question());
     return main.querySelector('h1').focus();
   }
+  lastAskError = null;
   document.getElementById('nav').replaceChildren(...Object.entries(PAGES).map(([id, name]) => h('a', { href: '#' + id, 'data-key': 'nav-' + id, 'aria-current': id === S.page && 'page' }, name)));
   main.replaceChildren(...VIEWS[S.page]().filter(Boolean));
   main.scrollTop = scroll;
