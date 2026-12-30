@@ -75,9 +75,6 @@ public sealed unsafe class AmdFan : IDisposable
         return result;
     }
 
-    /// <returns>null si le pilote ou la carte ne le permet pas.</returns>
-    public static AmdFan? TryOpen(string stateDirectory) => TryOpenAll(stateDirectory).FirstOrDefault();
-
     AmdFan(void* tuning, void* gpu, void* fan, string name, string backupPath)
     {
         _tuning = tuning; _gpu = gpu; _fan = fan;
