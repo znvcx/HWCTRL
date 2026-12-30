@@ -26,7 +26,7 @@ sealed partial class MainForm : Form
     public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Options options, WaitHandle wake)
     {
         (_config, _hardware, _backend, _options) = (config, hardware, backend, options);
-        _bridge = new Bridge(store, config, hardware, backend, light, rivals);
+        _bridge = new Bridge(store, config, hardware, backend, light, rivals, options.Demo);
         _startHidden = options.Tray;
 
         Text = "HWCTRL";
@@ -151,7 +151,8 @@ sealed partial class MainForm : Form
         Send(_bridge.ConfigMessage());
         Send(_bridge.DevicesMessage());
         Send(_bridge.RivalsMessage());
-        Send(_bridge.TickMessage(_hardware.Last));
+        if (!ReferenceEquals(_hardware.Last, Snapshot.Empty) || _hardware.Error is not null)
+            Send(_bridge.TickMessage(_hardware.Last));
     }
 
     void OnFansDiscovered() => SendConfig();

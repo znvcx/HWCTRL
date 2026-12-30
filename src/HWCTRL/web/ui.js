@@ -27,8 +27,8 @@ function slider(label, value, min, max, unit, change) {
     h('input', { type: 'range', min, max, step: 1, value, 'data-key': label, oninput: e => { out.textContent = e.target.value + unit; change(+e.target.value); } }), out);
 }
 
-const toggle = (label, hint, checked, change) => h('label', { class: 'option' },
-  h('input', { type: 'checkbox', role: 'switch', class: 'switch', checked, 'data-key': label, onchange: e => change(e.target.checked) }),
+const toggle = (label, hint, checked, change, disabled) => h('label', { class: 'option' },
+  h('input', { type: 'checkbox', role: 'switch', class: 'switch', checked, disabled, 'data-key': label, onchange: e => change(e.target.checked) }),
   h('span', {}, label, hint && h('div', { class: 'muted small' }, hint)));
 
 // Rotors : l'angle avance selon le régime réel, ralenti pour rester lisible.

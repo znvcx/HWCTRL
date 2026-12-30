@@ -30,7 +30,7 @@ public sealed class HardwareLoop : IDisposable
     void Run()
     {
         try { lock (_io) _source.Open(); }
-        catch (Exception e) { Error = e.Message; Log.Write("Ouverture du matériel impossible", e); return; }
+        catch (Exception e) { Error = e.Message; Log.Write("Ouverture du matériel impossible", e); Updated?.Invoke(Last); return; }
 
         var clock = Stopwatch.StartNew();
         var previous = clock.Elapsed.TotalSeconds;

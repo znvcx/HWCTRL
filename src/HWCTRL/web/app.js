@@ -3,9 +3,16 @@ const PAGES = { overview: 'Vue d’ensemble', fans: 'Ventilation', light: 'Lumi�
 let PROFILES = [], PROFILE_HINTS = {}, SOURCES = [], EFFECTS = {};
 const TYPES = { Motherboard: 'Carte mère', Dram: 'Mémoire', Gpu: 'Carte graphique', Cooler: 'Refroidissement', Ledstrip: 'Bande LED', Keyboard: 'Clavier', Mouse: 'Souris', Mousemat: 'Tapis', Headset: 'Casque' };
 
-const S = { config: null, autostart: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 } };
+const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 } };
 let live = [], onLeds = null, dragging = false, stale = false;
 const main = document.getElementById('main');
+const hasFocus = () => !!main.querySelector('input:focus, select:focus');
+main.addEventListener('focusout', () => setTimeout(() => { if (stale && !dragging && !hasFocus()) render(); }, 0));
+const clampPoints = (points, x0, x1) => {
+  const out = points.map(p => ({ ...p }));
+  for (let i = 0; i < out.length; i++) out[i].x = Math.min(x1 - (out.length - 1 - i), Math.max(i ? out[i - 1].x + 1 : x0, out[i].x));
+  return out;
+};
 
 /* ---------- Données ---------- */
 const resolve = src => {
@@ -112,7 +119,7 @@ function fans() {
   if (!list.length) return [h('h1', {}, 'Ventilation'), h('p', { class: 'muted' }, S.tick ? 'Aucun ventilateur pilotable détecté sur ce PC.' : 'Détection du matériel…')];
   const f = list.find(x => x.id === S.fan) ?? list[0]; S.fan = f.id;
   return [h('div', { class: 'split' },
-    h('div', {}, h('div', { class: 'list', role: 'list' }, list.map(x => {
+    h('div', {}, h('div', { class: 'list' }, list.map(x => {
       const r = rotor(), info = h('span', { class: 'muted small num' });
       live.push(() => { const n = S.tick.fans.find(y => y.id === x.id); if (n) { r.set(n.rpm, n.duty); info.textContent = `${round(n.rpm)} tr/min, ${round(n.duty)} %`; } });
       return h('button', { 'aria-current': x.id === f.id, 'data-key': x.id, onclick: () => { S.fan = x.id; render(); } }, r.el, h('span', {}, fanName(x)), info);
@@ -126,7 +133,12 @@ function editor(f) {
   live.push(() => { const n = S.tick.fans.find(x => x.id === f.id); test.disabled = !!n?.testing; test.textContent = n?.testing ? 'À fond pendant 6 s…' : 'Repérer ce ventilateur'; });
   const temps = (S.tick?.temps ?? []).map(t => [t.id, `${t.name} (${t.device})`]);
   if (![...SOURCES, ...temps].some(s => s[0] === c.source)) temps.push([c.source, 'Sonde absente de ce PC']);
-  const source = h('label', { class: 'field' }, 'Réagit à', h('select', { 'data-key': 'source', onchange: e => patchFan(f.id, { source: e.target.value }, true) },
+  const source = h('label', { class: 'field' }, 'Réagit à', h('select', { 'data-key': 'source', onchange: e => {
+    const src = e.target.value, x0 = src.endsWith('.load') ? 0 : 20;
+    const pts = clampPoints(c.points, x0, 100);
+    const changed = pts.some((p, i) => p.x !== c.points[i].x);
+    patchFan(f.id, changed ? { source: src, points: pts } : { source: src }, true);
+  } },
     [...SOURCES, ...temps].map(([v, n]) => h('option', { value: v, selected: v === c.source }, n))));
   const floor = c.pump ? 60 : 0;
   return h('div', { class: 'stack' },
@@ -162,7 +174,7 @@ function curve(f, c) {
   const X = v => L + (W - L - R) * (v - x0) / (x1 - x0), Y = v => T + (H - T - B) * (1 - v / 100);
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const svg = h('svg', { class: 'curve', viewBox: `0 0 ${W} ${H}` });
-  let pts = c.points.map(p => ({ ...p }));
+  let pts = clampPoints(c.points, x0, x1);
   const save = () => patchFan(f.id, { points: pts.map(p => ({ ...p })) });
   const at = e => { const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse()); return { x: Math.round(clamp(x0 + (p.x - L) / (W - L - R) * (x1 - x0), x0, x1)), y: Math.round(clamp((1 - (p.y - T) / (H - T - B)) * 100, 0, 100)) }; };
   const move = (i, x, y) => { pts[i] = { x: clamp(x, i ? pts[i - 1].x + 1 : x0, i < pts.length - 1 ? pts[i + 1].x - 1 : x1), y: clamp(y, 0, 100) }; draw(); save(); };
@@ -205,7 +217,7 @@ function curve(f, c) {
         h('circle', { class: 'pt', ...pos, r: 7, tabindex: 0, role: 'slider', 'aria-label': `Point ${i + 1}`, 'aria-valuenow': p.y, 'aria-valuetext': `${p.x}${unit} : ${p.y} %`, onpointerdown: grab, ondblclick: remove, onkeydown: key }));
     });
     svg.replaceChildren(...parts);
-    if (focus >= 0) svg.querySelectorAll('.pt')[focus]?.focus();
+    if (focus >= 0) svg.querySelectorAll('.pt')[Math.min(focus, pts.length - 1)]?.focus();
   }
   svg.addEventListener('dblclick', e => { if (pts.length >= 12) return; const p = at(e); if (pts.some(q => Math.abs(q.x - p.x) < 2)) return; pts.push(p); pts.sort((a, b) => a.x - b.x); draw(); save(); });
   draw();
@@ -228,8 +240,8 @@ function light() {
   const l = S.config.light, driven = S.devices.filter(d => d.live);
   const head = h('div', { class: 'row between' }, h('h1', {}, 'Lumière'), toggle('Allumée', null, l.on, on => { l.on = on; send({ t: 'light', patch: { on } }); render(); }));
   if (S.state === 'missing') return [head, h('p', { class: 'note' }, 'Le moteur RGB est absent du dossier du programme (engine\\OpenRGB). Récupérez l’archive complète de HWCTRL.')];
-  if (S.state === 'failed') return [head, h('div', { class: 'note row between' }, 'Le moteur RGB s’est arrêté plusieurs fois de suite.', h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Relancer'))];
-  if (!driven.length) return [head, S.state === 'starting' ? h('p', { class: 'muted' }, 'Recherche des appareils lumineux…') : h('div', { class: 'row' }, h('p', { class: 'muted' }, 'Aucun appareil RGB compatible détecté.'), h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Chercher à nouveau'))];
+  if (S.state === 'failed') return [head, rivalsNote(), h('div', { class: 'note row between' }, 'Le moteur RGB s’est arrêté plusieurs fois de suite.', h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Relancer'))];
+  if (!driven.length) return [head, rivalsNote(), S.state === 'starting' ? h('p', { class: 'muted' }, 'Recherche des appareils lumineux…') : h('div', { class: 'row' }, h('p', { class: 'muted' }, 'Aucun appareil RGB compatible détecté.'), h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Chercher à nouveau'))];
 
   if (!driven.some(d => d.key === S.target)) S.target = '';
   const own = l.overrides[S.target];
@@ -246,8 +258,16 @@ function light() {
   const tiles = Object.entries(EFFECTS).map(([kind, [name]]) => ({ kind, name, canvas: h('canvas') }));
   onLeds = m => { for (const s of stage) paintLeds(s.canvas, S.leds[s.d.key]?.[s.i] ?? ''); if (m?.previews) for (const t of tiles) paintSmooth(t.canvas, m.previews[t.kind]); };
   const colors = h('div', { class: 'swatches' }, fx.colors.map((c, i) => h('input', { type: 'color', value: c, 'aria-label': `Couleur ${i + 1}`, 'data-key': 'color' + i, oninput: e => apply({ colors: fx.colors.map((x, j) => j === i ? e.target.value : x) }) })),
-    fx.colors.length < 5 && h('button', { class: 'btn', 'data-key': 'color-add', 'aria-label': 'Ajouter une couleur', onclick: () => apply({ colors: [...fx.colors, '#FFFFFF'] }, true) }, 'Ajouter'),
-    fx.colors.length > 1 && h('button', { class: 'btn', 'data-key': 'color-del', 'aria-label': 'Retirer la dernière couleur', onclick: () => apply({ colors: fx.colors.slice(0, -1) }, true) }, 'Retirer'));
+    fx.colors.length < 5 && h('button', { class: 'btn', 'data-key': 'color-add', 'aria-label': 'Ajouter une couleur', onclick: () => {
+      const next = [...fx.colors, '#FFFFFF'];
+      apply({ colors: next }, true);
+      if (next.length >= 5) document.querySelector('[data-key="color-del"]')?.focus({ preventScroll: true });
+    } }, 'Ajouter'),
+    fx.colors.length > 1 && h('button', { class: 'btn', 'data-key': 'color-del', 'aria-label': 'Retirer la dernière couleur', onclick: () => {
+      const next = fx.colors.slice(0, -1);
+      apply({ colors: next }, true);
+      if (next.length <= 1) document.querySelector('[data-key="color0"]')?.focus({ preventScroll: true });
+    } }, 'Retirer'));
   const follow = kind => h('label', { class: 'field' }, 'Suit', h('select', { 'data-key': 'fx-source', onchange: e => apply({ source: e.target.value }, true) },
     SOURCES.filter(s => s[0].endsWith(kind)).map(([v, n]) => h('option', { value: v, selected: v === fx.source }, n))));
   return [head, rivalsNote(),
@@ -287,7 +307,8 @@ function system() {
       S.rivals.suspended > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Programmes désactivés'), h('p', { class: 'muted small' }, 'HWCTRL a désactivé d’autres programmes d’éclairage pour garder la main sur les LED.'),
         h('button', { class: 'btn', 'data-key': 'rivals-on', disabled: S.rivals.busy, onclick: () => send({ t: 'rivals', on: true }) }, 'Les réactiver')),
       h('section', { class: 'stack' }, h('h2', {}, 'Programme'),
-        toggle('Démarrer avec Windows', 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on })),
+        toggle('Démarrer avec Windows', S.demo ? 'Désactivé en mode démonstration.' : 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on }), S.demo),
+        S.autostartError && h('p', { class: 'note' }, S.autostartError),
         toggle('Continuer en arrière-plan à la fermeture', 'Sinon, fermer la fenêtre rend les ventilateurs au BIOS.', S.config.closeToTray, on => send({ t: 'closeToTray', on })))),
     h('section', { class: 'stack' }, h('h2', {}, 'Températures'), h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Sonde'), h('th', {}, 'Composant'), h('th', {}, 'Valeur'))), temps)),
   ];
@@ -320,11 +341,11 @@ function receive(m) {
   } else if (m.t === 'config') {
     // Une modification locale est encore en route : sa confirmation suivra.
     if (queue.size) return;
-    const same = S.config && JSON.stringify([S.config, S.autostart, S.pawnio]) === JSON.stringify([m.config, m.autostart, m.pawnio]);
-    Object.assign(S, { config: m.config, autostart: m.autostart, pawnio: m.pawnio });
+    const same = S.config && JSON.stringify([S.config, S.autostart, S.autostartError, S.demo, S.pawnio]) === JSON.stringify([m.config, m.autostart, m.autostartError ?? null, !!m.demo, m.pawnio]);
+    Object.assign(S, { config: m.config, autostart: m.autostart, autostartError: m.autostartError ?? null, demo: !!m.demo, pawnio: m.pawnio });
     if (!same && !main.querySelector('input[type=range]:active, input[type=color]:focus')) render();
-  } else if (m.t === 'rivals') { S.rivals = m; render(); }
-  else if (m.t === 'devices') { S.devices = m.devices; S.state = m.state; render(); }
+  } else if (m.t === 'rivals') { S.rivals = m; if (!hasFocus()) render(); else stale = true; }
+  else if (m.t === 'devices') { S.devices = m.devices; S.state = m.state; if (!hasFocus()) render(); else stale = true; }
   else if (m.t === 'tick') {
     S.tick = m;
     const now = Date.now() / 1000;

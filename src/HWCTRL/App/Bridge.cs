@@ -7,7 +7,7 @@ using HwCtrl.Lighting;
 namespace HwCtrl.App;
 
 /// <summary>Traduit les actions de l'interface en changements de configuration, et l'état en messages JSON.</summary>
-sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals) : IDisposable
+sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, bool demo = false) : IDisposable
 {
     static readonly JsonSerializerOptions Json = ConfigStore.Json;
     readonly object _saveGate = new();
@@ -17,6 +17,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     });
     bool _disposed;
     bool? _autostart;
+    string? _autostartError;
 
     public string Page { get; private set; } = "overview";
     public event Action? ConfigChanged;
@@ -41,7 +42,13 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             case "rivals": if (m["on"]!.GetValue<bool>()) rivals.Restore(); else rivals.Disable(); return;
             case "pawnio": SystemIntegration.OpenPawnIoPage(); return;
             case "closeToTray": lock (config.Sync) config.CloseToTray = m["on"]!.GetValue<bool>(); break;
-            case "autostart": SystemIntegration.SetAutostart(m["on"]!.GetValue<bool>()); _autostart = null; break;
+            case "autostart":
+                if (demo) return;
+                var want = m["on"]!.GetValue<bool>();
+                if (SystemIntegration.SetAutostart(want)) { _autostart = want; _autostartError = null; }
+                else { _autostart = null; _autostartError = $"Impossible de {(want ? "créer" : "supprimer")} la tâche de démarrage automatique."; }
+                ConfigChanged?.Invoke();
+                return;
             default: return;
         }
         Changed();
@@ -135,8 +142,8 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
 
     public string ConfigMessage()
     {
-        _autostart ??= SystemIntegration.AutostartEnabled;
-        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart, pawnio = SystemIntegration.PawnIoInstalled }, Json);
+        _autostart ??= demo ? false : SystemIntegration.AutostartEnabled;
+        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart, autostartError = _autostartError, demo, pawnio = SystemIntegration.PawnIoInstalled }, Json);
     }
 
     public string DevicesMessage() => JsonSerializer.Serialize(new { t = "devices", state = backend.State, devices = backend.Devices }, Json);
