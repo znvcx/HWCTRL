@@ -176,7 +176,12 @@ sealed partial class MainForm : Form
         else if (e.Mode == PowerModes.Resume) { _hardware.Resume(); _backend.Rescan(); }
     }
 
-    void OnSessionEnding(object? _, SessionEndingEventArgs e) { _quit = true; Post(Close); }
+    void OnSessionEnding(object? _, SessionEndingEventArgs e)
+    {
+        // Windows peut tuer le processus avant que Close soit traité : les ventilateurs sont rendus tout de suite.
+        _hardware.Dispose();
+        _quit = true; Post(Close);
+    }
 
     void Restore()
     {

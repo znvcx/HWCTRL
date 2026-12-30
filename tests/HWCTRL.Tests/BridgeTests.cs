@@ -357,7 +357,10 @@ public class BridgeTests
             _light.Dispose();
             _hardware.Dispose();
             Backend.Dispose();
-            _directory.Delete(recursive: true);
+            // La synchronisation lancée en arrière-plan par la réponse peut encore lire participation.json.
+            for (var attempt = 0; ; attempt++)
+                try { _directory.Delete(recursive: true); break; }
+                catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
         }
     }
 
