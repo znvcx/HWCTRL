@@ -493,8 +493,32 @@ public class LightEngineTests
 public class TemperatureServerTests
 {
     static readonly Snapshot Snap = new("", new("cpu", 54.26, 10, null, null), null, null, [], []);
+    static readonly Snapshot Both = new("", new("cpu", 54.26, 10, null, null), new("gpu", 67.84, 30, null, null), null, [], []);
 
     [Fact]
+    public void Answer_formats_cpu_gpu_missing_and_unknown_sensors_without_listener()
+    {
+        using var cpu = System.Text.Json.JsonDocument.Parse(TemperatureServer.Answer(Both, "cpu.temp"));
+        Assert.Equal("ok", cpu.RootElement.GetProperty("result").GetString());
+        Assert.Equal(54.3, cpu.RootElement.GetProperty("value").GetDouble());
+        Assert.Equal("{0:F1} °", cpu.RootElement.GetProperty("format").GetString());
+
+        using var gpu = System.Text.Json.JsonDocument.Parse(TemperatureServer.Answer(Both, "gpu.temp"));
+        Assert.Equal("ok", gpu.RootElement.GetProperty("result").GetString());
+        Assert.Equal(67.8, gpu.RootElement.GetProperty("value").GetDouble());
+
+        using var missing = System.Text.Json.JsonDocument.Parse(TemperatureServer.Answer(Snap, "gpu.temp"));
+        Assert.Equal("fail", missing.RootElement.GetProperty("result").GetString());
+
+        using var unknown = System.Text.Json.JsonDocument.Parse(TemperatureServer.Answer(Both, "cpu.load"));
+        Assert.Equal("fail", unknown.RootElement.GetProperty("result").GetString());
+
+        using var none = System.Text.Json.JsonDocument.Parse(TemperatureServer.Answer(Both, null));
+        Assert.Equal("fail", none.RootElement.GetProperty("result").GetString());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task Gives_temperatures_and_nothing_else()
     {
         const int port = 18734;

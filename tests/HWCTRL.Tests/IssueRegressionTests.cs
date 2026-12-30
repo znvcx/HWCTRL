@@ -1,0 +1,220 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using HwCtrl.App;
+using HwCtrl.Core;
+using HwCtrl.Hardware;
+using Xunit;
+
+public sealed class IssueRegressionTests
+{
+    [Fact]
+    public void Watchdog_ignores_out_of_range_ticks()
+    {
+        var now = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc);
+        var recent = now.AddMinutes(-2).Ticks.ToString();
+        var old = now.AddMinutes(-20).Ticks.ToString();
+        var result = Watchdog.FilterRecentRestarts(["-1", long.MaxValue.ToString(), "abc", old, recent], now);
+        Assert.Equal([recent], result);
+    }
+
+    [Fact]
+    public void Watchdog_does_not_restart_when_running_file_is_removed()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-wd");
+        try
+        {
+            var running = Path.Combine(dir.FullName, "running");
+            File.WriteAllText(running, "1234");
+            Assert.True(Watchdog.ShouldRestart(running, 1234));
+            Assert.False(Watchdog.ShouldRestart(running, 5678));
+            File.Delete(running);
+            Assert.False(Watchdog.ShouldRestart(running, 1234));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"factory":true}""")]
+    [InlineData("""{"factory":true,"zeroRpm":false}""")]
+    [InlineData("""{"factory":true,"zeroRpm":false,"points":[]}""")]
+    [InlineData("""{"factory":false,"zeroRpm":true,"points":[[50]]}""")]
+    [InlineData("""{"factory":"true","zeroRpm":false,"points":[[50,50]]}""")]
+    public void AmdFan_rejects_incomplete_or_invalid_backup_json(string json)
+    {
+        Assert.Null(AmdFan.ParseOriginal(json));
+    }
+
+    [Fact]
+    public void AmdFan_accepts_complete_valid_backup_json()
+    {
+        var parsed = AmdFan.ParseOriginal("""{"factory":false,"zeroRpm":true,"points":[[40,25],[70,65]]}""");
+        Assert.NotNull(parsed);
+        Assert.False(parsed!.Factory);
+        Assert.True(parsed.ZeroRpm);
+        Assert.Equal(2, parsed.Points.Count);
+        Assert.Equal([40, 25], parsed.Points[0]);
+        Assert.Equal([70, 65], parsed.Points[1]);
+    }
+
+    [Fact]
+    public void AmdFan_setpoint_handles_clamping_zero_rpm_rate_limit_and_urgent_max()
+    {
+        var t0 = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc);
+
+        var zero = AmdFan.DecideSetpoint(0, hasZeroRpm: true, minSpeed: 20, maxSpeed: 100, applied: -1, appliedAt: DateTime.MinValue, now: t0);
+        Assert.True(zero.Apply);
+        Assert.Equal(0, zero.Target);
+        Assert.True(zero.ZeroRpm);
+
+        var clampedLow = AmdFan.DecideSetpoint(5, hasZeroRpm: false, minSpeed: 25, maxSpeed: 100, applied: -1, appliedAt: DateTime.MinValue, now: t0);
+        Assert.True(clampedLow.Apply);
+        Assert.Equal(25, clampedLow.Target);
+        Assert.Equal(25, clampedLow.Speed);
+
+        var deadband = AmdFan.DecideSetpoint(51, hasZeroRpm: false, minSpeed: 20, maxSpeed: 100, applied: 50, appliedAt: t0, now: t0.AddSeconds(10));
+        Assert.False(deadband.Apply);
+
+        var rateLimited = AmdFan.DecideSetpoint(60, hasZeroRpm: false, minSpeed: 20, maxSpeed: 100, applied: 50, appliedAt: t0, now: t0.AddSeconds(1));
+        Assert.False(rateLimited.Apply);
+
+        var urgentMax = AmdFan.DecideSetpoint(100, hasZeroRpm: false, minSpeed: 20, maxSpeed: 100, applied: 50, appliedAt: t0, now: t0.AddMilliseconds(200));
+        Assert.True(urgentMax.Apply);
+        Assert.Equal(100, urgentMax.Target);
+        Assert.Equal(100, urgentMax.Speed);
+    }
+
+    [Fact]
+    public void Log_write_does_not_throw_when_target_path_is_a_directory()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-log");
+        try
+        {
+            Log.Init(dir.FullName);
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "hwctrl.log"));
+            var ex = Record.Exception(() => Log.Write("test", new UnauthorizedAccessException("secret-path")));
+            Assert.Null(ex);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void FanEngine_invokes_driver_without_holding_config_sync()
+    {
+        var config = new AppConfig { Profile = "balanced" };
+        var couldEnterConfigLock = false;
+        var source = new CallbackSource
+        {
+            OnSetDuty = (_, _) => couldEnterConfigLock = Monitor.TryEnter(config.Sync),
+        };
+        try
+        {
+            var engine = new FanEngine(source, config);
+            var snap = new Snapshot("", new("CPU", 60, 20, null, null), null, null,
+                [new("fan1", "Fan 1", "MB", 900, 40, false)], []);
+            engine.Tick(snap, 1, DateTime.UtcNow);
+            Assert.True(couldEnterConfigLock);
+        }
+        finally
+        {
+            if (couldEnterConfigLock) Monitor.Exit(config.Sync);
+        }
+    }
+
+    [Fact]
+    public void HardwareLoop_retries_release_after_repeated_read_failures()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-loop");
+        try
+        {
+            var config = new AppConfig { Profile = "performance" };
+            var readCount = 0;
+            var releaseCount = 0;
+            var released = new ManualResetEventSlim();
+            var source = new CallbackSource
+            {
+                OnRead = () =>
+                {
+                    if (++readCount == 1)
+                        return new Snapshot("", new("CPU", 60, 20, null, null), null, null,
+                            [new("fan1", "Fan 1", "MB", 900, 40, false)], []);
+                    throw new InvalidOperationException("read failed");
+                },
+                OnRelease = _ =>
+                {
+                    if (++releaseCount == 1) throw new InvalidOperationException("transient release error");
+                    released.Set();
+                },
+            };
+
+            using var loop = new HardwareLoop(source, config);
+            loop.Start();
+            Assert.True(released.Wait(TimeSpan.FromSeconds(12)));
+            Assert.True(releaseCount >= 2);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Telemetry_handles_consent_withdrawal_during_inflight_send()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-tel-offline");
+        try
+        {
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bodies = new List<JsonElement>();
+            var call = 0;
+
+            var handler = new StubHandler(async request =>
+            {
+                var body = await request.Content!.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(body);
+                lock (bodies) bodies.Add(doc.RootElement.Clone());
+                if (Interlocked.Increment(ref call) == 1)
+                {
+                    firstStarted.TrySetResult();
+                    await releaseFirst.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json"),
+                };
+            });
+
+            using var telemetry = new Telemetry(dir.FullName, "https://example.invalid/ping", handler);
+            var enableTask = telemetry.Set(true);
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            var disableTask = telemetry.Set(false);
+            releaseFirst.TrySetResult();
+            await Task.WhenAll(enableTask, disableTask).WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.False(telemetry.Current.Enabled);
+            Assert.Equal(2, bodies.Count);
+            var firstId = bodies[0].GetProperty("instance").GetString();
+            Assert.Equal("hwctrl", bodies[0].GetProperty("app").GetString());
+            Assert.Equal(firstId, bodies[1].GetProperty("instance").GetString());
+            Assert.True(bodies[1].GetProperty("retirer").GetBoolean());
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
+    }
+
+    sealed class CallbackSource : IHardwareSource
+    {
+        public Func<Snapshot>? OnRead { get; init; }
+        public Action<string, double>? OnSetDuty { get; init; }
+        public Action<string>? OnRelease { get; init; }
+        public void Open() { }
+        public Snapshot Read() => OnRead?.Invoke() ?? Snapshot.Empty;
+        public void SetDuty(string fanId, double percent) => OnSetDuty?.Invoke(fanId, percent);
+        public void Release(string fanId) => OnRelease?.Invoke(fanId);
+        public void Dispose() { }
+    }
+}

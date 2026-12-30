@@ -30,6 +30,13 @@ function later(key, message) {
   if (!queue.has(key)) setTimeout(() => { const m = queue.get(key); if (!m) return; queue.delete(key); send(m()); }, 60);
   queue.set(key, message);
 }
+function flushQueue(prefix) {
+  for (const [key, m] of [...queue]) {
+    if (!key.startsWith(prefix)) continue;
+    queue.delete(key);
+    send(m());
+  }
+}
 function patchFan(id, patch, redraw) {
   Object.assign(S.config.fans[id], patch);
   if (Object.keys(patch).some(k => k !== 'name' && k !== 'pump')) S.config.profile = 'custom';
@@ -56,7 +63,7 @@ function overview() {
   return [
     !S.pawnio && pawnioBanner(),
     h('section', { class: 'climate', 'aria-label': 'Températures' }, chart, h('div', { class: 'readouts' }, cpu, gpu)),
-    h('section', { class: 'row' }, segmented('Profil', PROFILES.map(([a, b]) => [a, b, a === 'custom' && !S.config.customFans]), profile, name => { S.config.profile = name; send({ t: 'profile', name }); render(); }), h('p', { class: 'muted' }, PROFILE_HINTS[profile])),
+    h('section', { class: 'row' }, segmented('Profil', PROFILES.map(([a, b]) => [a, b, a === 'custom' && !S.config.customFans]), profile, name => { flushQueue('fan'); S.config.profile = name; send({ t: 'profile', name }); render(); }), h('p', { class: 'muted' }, PROFILE_HINTS[profile])),
     items.length ? h('section', { class: 'rotors', 'aria-label': 'Ventilateurs' }, items) : h('p', { class: 'muted' }, S.tick ? 'Aucun ventilateur pilotable détecté.' : 'Détection du matériel…'),
     S.config.light.on && S.devices.length > 0 && h('button', { class: 'ribbon', 'data-key': 'light-ribbon', 'aria-label': 'Ouvrir les réglages de lumière', onclick: () => location.hash = 'light' }, strip, glow),
   ];

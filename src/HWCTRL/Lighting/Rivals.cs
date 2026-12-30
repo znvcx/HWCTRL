@@ -12,7 +12,7 @@ public sealed record Rival(string Id, string Name, bool Fix, string? Advice);
 /// le dernier qui écrit gagne, et la mémoire vive ignore alors nos couleurs sans signaler d'erreur.
 /// Tout ce qui est désactivé ici est noté dans la configuration et peut être rétabli.
 /// </summary>
-public sealed class Rivals(AppConfig config, bool demo) : IDisposable
+public sealed class Rivals(AppConfig config, bool demo, Action? persist = null) : IDisposable
 {
     sealed record Known(string Id, string Name, string[] Processes, string? Service = null, string? Advice = null);
 
@@ -30,6 +30,7 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
     readonly object _work = new();
     System.Threading.Timer? _timer;
     bool _demoFixed;
+    bool _disposed;
 
     public IReadOnlyList<Rival> Active { get; private set; } = [];
     public bool Busy { get; private set; }
@@ -117,15 +118,20 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
     {
         lock (_work)
         {
+            if (_disposed) return;
             Busy = true; Changed?.Invoke();
             try { action(); } catch (Exception e) { Log.Write(what, e); }
             Busy = false;
-            Refresh();
+            if (!_disposed) Refresh();
             Changed?.Invoke();
         }
     });
 
-    void Remember(string name, int value) { lock (config.Sync) config.Light.Suspended[name] = value; }
+    void Remember(string name, int value)
+    {
+        lock (config.Sync) config.Light.Suspended[name] = value;
+        persist?.Invoke();
+    }
 
     static int? StartType(string service)
     {
@@ -165,5 +171,11 @@ public sealed class Rivals(AppConfig config, bool demo) : IDisposable
         return ok;
     }
 
-    public void Dispose() => _timer?.Dispose();
+    public void Dispose()
+    {
+        _disposed = true;
+        _timer?.Dispose();
+        if (Monitor.TryEnter(_work, 3000)) Monitor.Exit(_work);
+        else Log.Write("Modification des concurrents encore en cours à la fermeture");
+    }
 }

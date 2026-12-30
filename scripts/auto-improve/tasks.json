@@ -13,7 +13,7 @@
     "title": "Droits Windows, isolation WebView2 et données sensibles",
     "scope": "fix",
     "sensitive": true,
-    "focus": "Vérifie l'élévation UAC/admin (Program.cs), le chargement des DLL et exécutables système depuis Environment.SystemDirectory (AmdFan.cs, Rivals.cs, SystemIntegration.cs), l'accès matériel (LhmSource.cs, DemoSource.cs, Snapshot.cs) et RGB (Backend.cs), l'isolation WebView2 (MainForm.cs : DenyCors, navigation restreinte à https://hwctrl.local/, DevTools hors débogueur), l'écoute OpenRGB sur 127.0.0.1 et l'absence de fuite de données sensibles dans les journaux et diagnostics."
+    "focus": "Vérifie l'élévation UAC/admin (Program.cs), le chargement des DLL et exécutables système depuis Environment.SystemDirectory (AmdFan.cs, Rivals.cs, SystemIntegration.cs), l'accès matériel (LhmSource.cs, DemoSource.cs, Snapshot.cs) et RGB (Backend.cs), le serveur HTTP des températures (TemperatureServer.cs : liaison exclusive à 127.0.0.1, routage `/Sensor?action=Get`, réponses JSON CPU/GPU et lecture seule), l'isolation WebView2 (MainForm.cs : DenyCors, navigation restreinte à https://hwctrl.local/, DevTools hors débogueur), l'écoute OpenRGB sur 127.0.0.1 et l'absence de fuite de données sensibles dans les journaux et diagnostics."
   },
   {
     "id": "secu-dependances",
@@ -63,7 +63,7 @@
     "area": "tests",
     "title": "Un test sur une fonction importante",
     "scope": "fix",
-    "focus": "Choisis une fonction importante et peu testée (courbes/sécurité thermique dans FanEngine.cs, validation dans Config.cs et Catalog.cs, effets dans Effects.cs, détection de concurrents dans Rivals.cs, routage/validation JSON dans Bridge.cs, simulation dans DemoSource.cs, boucle matérielle dans HardwareLoop.cs) et ajoute un test xUnit ciblé dans tests/HWCTRL.Tests/. N'introduis pas de nouvel outil de test. Sur cette machine, utilise %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe test tests\\HWCTRL.Tests."
+    "focus": "Choisis une fonction importante et peu testée (courbes/sécurité thermique dans FanEngine.cs, logique de consigne et validation de sauvegarde dans AmdFan.cs, validation dans Config.cs et Catalog.cs, effets dans Effects.cs, détection de concurrents dans Rivals.cs, routage/validation JSON dans Bridge.cs, simulation dans DemoSource.cs, boucle matérielle dans HardwareLoop.cs) et ajoute un test xUnit ciblé dans tests/HWCTRL.Tests/. N'introduis pas de nouvel outil de test. Sur cette machine, utilise %LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe test tests\\HWCTRL.Tests --filter \"Category!=Integration\"."
   },
   {
     "id": "tests-protocole",
@@ -113,6 +113,14 @@
     "title": "Audit d'architecture",
     "scope": "report",
     "focus": "Parcours l'architecture du projet (Core, Hardware, Lighting, App, web) et consigne les problèmes structurels (couplages, responsabilités mélangées, risques de régression, cycle de vie des processus/matériel) qui mériteraient un chantier dédié."
+  },
+  {
+    "id": "participation-confidentialite",
+    "area": "confidentialité",
+    "title": "Participation et confidentialité",
+    "scope": "fix",
+    "sensitive": true,
+    "focus": "Vérifie le parcours de consentement et les échanges sortants de participation (Telemetry.cs, Bridge.cs messages `telemetry`/`participate`, README.md et tests/HWCTRL.Tests/TelemetryTests.cs) : données envoyées strictement conformes, cadence hebdomadaire, retrait du consentement y compris pendant un envoi en cours, et cohérence entre la documentation, l'IPC WebView2 et l'interface."
   },
   {
     "id": "meta-auto-improve",

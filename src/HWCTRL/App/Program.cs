@@ -36,7 +36,7 @@ static class Program
         using var hardware = new HardwareLoop(options.Demo ? new DemoSource() : new LhmSource(data), config);
         using ILightBackend backend = options.Demo ? new DemoBackend()
             : new OpenRgbBackend(EnginePath, Path.Combine(data, "openrgb"), config);
-        using var rivals = new Rivals(config, options.Demo);
+        using var rivals = new Rivals(config, options.Demo, () => store.Save(config));
         using var light = new LightEngine(backend, config, () => hardware.Last);
         using var temperatures = new TemperatureServer(() => hardware.Last, options.Demo ? TemperatureServer.DemoPort : TemperatureServer.Port);
 

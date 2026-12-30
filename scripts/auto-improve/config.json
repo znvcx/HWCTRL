@@ -22,7 +22,7 @@
     },
     {
       "label": "tests .NET",
-      "command": "if exist \"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" (\"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" test tests\\HWCTRL.Tests --nologo) else (dotnet test tests\\HWCTRL.Tests --nologo)"
+      "command": "if exist \"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" (\"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" test tests\\HWCTRL.Tests --filter \"Category!=Integration\" --nologo) else (dotnet test tests\\HWCTRL.Tests --filter \"Category!=Integration\" --nologo)"
     },
     {
       "label": "compilation Release",

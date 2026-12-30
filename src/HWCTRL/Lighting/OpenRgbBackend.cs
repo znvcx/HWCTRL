@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using HwCtrl.Core;
 using OpenRGB.NET;
 using Color = OpenRGB.NET.Color;
@@ -24,18 +25,27 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     readonly AutoResetEvent _sendSignal = new(false);
     readonly ChildProcesses _job = new();
     readonly HashSet<string> _resized = [];
+    readonly ConditionalWeakTable<LightDevice, DeviceEpoch> _epochs = new();
+    readonly Dictionary<string, LightDevice> _byKey = [];
     Thread? _thread, _senderThread;
     Process? _process;
     OpenRgbClient? _client;
+    int _connectionId, _inventoryId;
+    long _confirmedSends;
     volatile bool _restart, _reload;
     int _disposed;
 
-    sealed class PendingFrame(LightDevice device)
+    sealed record DeviceEpoch(int Connection, int Inventory);
+
+    sealed class PendingFrame(LightDevice device, DeviceEpoch? epoch)
     {
         public LightDevice Device { get; set; } = device;
+        public DeviceEpoch? Epoch { get; set; } = epoch;
         public Color[]? Colors { get; set; }
         public bool Hold { get; set; }
     }
+
+    internal long ConfirmedSends => Interlocked.Read(ref _confirmedSends);
 
     public BackendState State { get; private set; } = BackendState.Starting;
     public IReadOnlyList<LightDevice> Devices { get; private set; } = [];
@@ -56,7 +66,7 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
 
     void Supervise()
     {
-        if (!File.Exists(enginePath)) { Log.Write($"Moteur RGB introuvable : {enginePath}"); Set(BackendState.Missing, []); return; }
+        if (!File.Exists(enginePath)) { Log.Write(@"Moteur RGB introuvable : engine\OpenRGB\OpenRGB.exe"); Set(BackendState.Missing, []); return; }
         var failures = 0;
         while (!_stop.IsCancellationRequested)
         {
@@ -96,8 +106,13 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
         {
             _stop.Token.ThrowIfCancellationRequested();
             proc = Process.Start(info)!;
+            if (!_job.Add(proc))
+            {
+                try { if (!proc.HasExited) { proc.Kill(); proc.WaitForExit(2000); } } catch (Exception) { }
+                proc.Dispose();
+                throw new InvalidOperationException("Attachement du moteur RGB au Job Windows impossible");
+            }
             _process = proc;
-            _job.Add(proc);
         }
 
         var deadline = DateTime.UtcNow.AddSeconds(20);
@@ -111,7 +126,7 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
                 c = new OpenRgbClient("127.0.0.1", port, "HWCTRL", false, 3000);
                 c.Connect();
                 c.DeviceListUpdated += (_, _) => _reload = true;
-                lock (_gate) _client = c;
+                lock (_gate) { _client = c; _connectionId++; _byKey.Clear(); }
                 return;
             }
             catch (Exception) when (DateTime.UtcNow < deadline) { c?.Dispose(); Thread.Sleep(300); }
@@ -144,6 +159,9 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
         var list = new List<LightDevice>();
         lock (_gate)
         {
+            _inventoryId++;
+            _byKey.Clear();
+            var epoch = new DeviceEpoch(_connectionId, _inventoryId);
             var seen = new Dictionary<string, int>();
             foreach (var d in _client!.GetAllControllerData())
             {
@@ -154,6 +172,8 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
                 var live = d.Modes.Any(m => m.Name is "Direct" or "Custom");
                 var device = new LightDevice(d.Index, key, d.Name, d.Type.ToString(), live,
                     [.. d.Zones.Select(z => new LightZone(z.Index, z.Name.Replace("Addressable RGB Header", "Prise ARGB"), (int)z.LedCount, (int)z.LedsMin, (int)z.LedsMax))]);
+                _epochs.AddOrUpdate(device, epoch);
+                _byKey[key] = device;
                 list.Add(device);
                 if (live && ShouldDrive()) _client.SetCustomMode(d.Index);
                 if (live) foreach (var z in device.Zones.Where(z => z.Resizable)) ApplySize(device, z);
@@ -177,19 +197,28 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     public void Resize(LightDevice d, LightZone z, int leds)
     {
         lock (_gate)
-            try { _client?.ResizeZone(d.Index, z.Index, Math.Clamp(leds, z.Min, z.Max)); _reload = true; }
+            try
+            {
+                if (_client is null || !_byKey.TryGetValue(d.Key, out var current) || !current.Live) return;
+                var zone = current.Zones.FirstOrDefault(x => x.Index == z.Index && x.Resizable);
+                if (zone is null) return;
+                _client.ResizeZone(current.Index, zone.Index, Math.Clamp(leds, zone.Min, zone.Max));
+                _reload = true;
+            }
             catch (Exception e) { Log.Write("Redimensionnement de zone", e); }
     }
 
     public void Push(LightDevice d, ReadOnlySpan<Rgb> leds)
     {
         if (!d.Live || leds.Length == 0 || Volatile.Read(ref _disposed) != 0) return;
+        _epochs.TryGetValue(d, out var epoch);
         var colors = new Color[leds.Length];
         for (var i = 0; i < leds.Length; i++) colors[i] = new Color(leds[i].R, leds[i].G, leds[i].B);
         lock (_sendGate)
         {
-            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d);
+            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d, epoch);
             item.Device = d;
+            item.Epoch = epoch;
             item.Colors = colors;
         }
         _sendSignal.Set();
@@ -205,10 +234,12 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     public void Hold(LightDevice d)
     {
         if (!d.Live || Volatile.Read(ref _disposed) != 0) return;
+        _epochs.TryGetValue(d, out var epoch);
         lock (_sendGate)
         {
-            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d);
+            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d, epoch);
             item.Device = d;
+            item.Epoch = epoch;
             item.Hold = true;
         }
         _sendSignal.Set();
@@ -236,8 +267,13 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
                     lock (_gate)
                     {
                         if (_client is null) continue;
+                        if (item.Epoch is not { } ep || ep.Connection != _connectionId || ep.Inventory != _inventoryId) continue;
                         if (item.Hold) _client.SetCustomMode(item.Device.Index);
-                        if (item.Colors is { } colors) _client.UpdateLeds(item.Device.Index, colors);
+                        if (item.Colors is { } colors)
+                        {
+                            _client.UpdateLeds(item.Device.Index, colors);
+                            Interlocked.Increment(ref _confirmedSends);
+                        }
                     }
                 }
                 catch (Exception e) { Log.Write("Envoi des couleurs", e); }
@@ -257,7 +293,7 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
             try { if (!p.HasExited) { p.Kill(); p.WaitForExit(2000); } } catch (Exception) { }
             p.Dispose();
         }
-        lock (_gate) { try { _client?.Dispose(); } catch (Exception) { } _client = null; }
+        lock (_gate) { try { _client?.Dispose(); } catch (Exception) { } _client = null; _byKey.Clear(); _connectionId++; }
     }
 
     static int FreePort()

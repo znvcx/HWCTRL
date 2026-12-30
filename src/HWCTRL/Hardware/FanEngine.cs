@@ -47,23 +47,37 @@ public sealed class FanRegulator
 public sealed class FanEngine(IHardwareSource source, AppConfig config)
 {
     public const double CriticalTemp = 95, CriticalRelease = 85;
+    readonly object _state = new();
     readonly Dictionary<string, FanRegulator> _regulators = [];
     readonly HashSet<string> _held = [];
     readonly Dictionary<string, DateTime> _tests = [];
     readonly Dictionary<string, int> _failures = [];
 
     public bool Critical { get; private set; }
+    public bool HasHeld { get { lock (_state) return _held.Count > 0; } }
     public event Action? FansDiscovered;
 
-    public void Test(string id, DateTime now) { lock (config.Sync) _tests[id] = now.AddSeconds(6); }
+    public void Test(string id, DateTime now) { lock (_state) _tests[id] = now.AddSeconds(6); }
     /// <summary>Refuse les commandes : laissé à son pilote jusqu'au prochain démarrage.</summary>
-    public bool IsFaulty(string id) { lock (config.Sync) return _failures.GetValueOrDefault(id) >= 3; }
-    public bool IsTesting(string id) { lock (config.Sync) return _tests.ContainsKey(id); }
+    public bool IsFaulty(string id) { lock (_state) return _failures.GetValueOrDefault(id) >= 3; }
+    public bool IsTesting(string id) { lock (_state) return _tests.ContainsKey(id); }
 
     public void Tick(Snapshot s, double dt, DateTime now)
     {
         var discovered = false;
+        var snapshots = new List<(FanReading Fan, FanConfig Config)>(s.Fans.Count);
         lock (config.Sync)
+        {
+            foreach (var fan in s.Fans)
+            {
+                var c = Discover(fan, out var isNew);
+                if (isNew) discovered = true;
+                snapshots.Add((fan, c.Clone()));
+            }
+        }
+
+        var actions = new List<(FanReading Fan, double? Duty, bool Release)>(snapshots.Count);
+        lock (_state)
         {
             var hottest = s.Resolve("max.temp");
             var wasCritical = Critical;
@@ -72,10 +86,8 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
             if (wasCritical && !Critical)
                 foreach (var r in _regulators.Values) r.Reset();
 
-            foreach (var fan in s.Fans)
+            foreach (var (fan, c) in snapshots)
             {
-                var c = Discover(fan, out var isNew);
-                if (isNew) discovered = true;
                 if (_tests.TryGetValue(fan.Id, out var until) && now >= until) { _tests.Remove(fan.Id); Regulator(fan.Id).Reset(); }
 
                 double? duty;
@@ -85,22 +97,37 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
                 else if (Critical) duty = 100;
                 else duty = Regulator(fan.Id).Step(c, s.Resolve(c.Source), fan.Duty, dt);
 
-                try
+                if (duty is { } d) actions.Add((fan, d, false));
+                else if (_held.Contains(fan.Id))
                 {
-                    if (duty is { } d) { _held.Add(fan.Id); source.SetDuty(fan.Id, d); _failures.Remove(fan.Id); }
-                    else if (_held.Contains(fan.Id))
-                    {
-                        Regulator(fan.Id).Reset();
-                        source.Release(fan.Id);
-                        _held.Remove(fan.Id);
-                    }
+                    Regulator(fan.Id).Reset();
+                    actions.Add((fan, null, true));
                 }
-                catch (Exception e)
+            }
+        }
+
+        // Appels matériels hors de config.Sync pour ne pas bloquer WebView2 ni le rendu RGB.
+        foreach (var (fan, duty, release) in actions)
+        {
+            try
+            {
+                if (duty is { } d)
                 {
-                    // Un ventilateur en panne ne doit pas empêcher de piloter les autres.
-                    _failures[fan.Id] = _failures.GetValueOrDefault(fan.Id) + 1;
-                    Log.Write($"Commande refusée par {fan.Name} ({fan.Id})", e);
+                    lock (_state) _held.Add(fan.Id);
+                    source.SetDuty(fan.Id, d);
+                    lock (_state) _failures.Remove(fan.Id);
                 }
+                else if (release)
+                {
+                    source.Release(fan.Id);
+                    lock (_state) _held.Remove(fan.Id);
+                }
+            }
+            catch (Exception e)
+            {
+                // Un ventilateur en panne ne doit pas empêcher de piloter les autres.
+                lock (_state) _failures[fan.Id] = _failures.GetValueOrDefault(fan.Id) + 1;
+                Log.Write($"Commande refusée par {fan.Name} ({fan.Id})", e);
             }
         }
         if (discovered) FansDiscovered?.Invoke();
@@ -129,11 +156,21 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
     /// <summary>Rend tous les ventilateurs au BIOS. Appelé à la fermeture, à la mise en veille et en cas de plantage.</summary>
     public void ReleaseAll()
     {
-        lock (config.Sync)
+        string[] ids;
+        lock (_state)
         {
-            foreach (var id in _held.ToArray())
-                try { source.Release(id); _held.Remove(id); } catch (Exception e) { Log.Write($"Libération de {id} impossible", e); }
-            _tests.Clear(); _regulators.Clear();
+            ids = [.. _held];
+            _tests.Clear();
+            _regulators.Clear();
+        }
+        foreach (var id in ids)
+        {
+            try
+            {
+                source.Release(id);
+                lock (_state) _held.Remove(id);
+            }
+            catch (Exception e) { Log.Write($"Libération de {id} impossible", e); }
         }
     }
 }

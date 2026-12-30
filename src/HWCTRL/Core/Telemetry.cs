@@ -8,7 +8,7 @@ namespace HwCtrl.Core;
 /// semaine au plus son nom, sa version et un numéro tiré au hasard. Rien ne part tant que la question n'a pas reçu un oui.
 /// </summary>
 /// <param name="url">Vide : ni question, ni envoi.</param>
-public sealed class Telemetry(string directory, string url) : IDisposable
+public sealed class Telemetry : IDisposable
 {
     public const string PublicPage = "https://ping.zrx.one/";
     const string App = "hwctrl";
@@ -20,11 +20,23 @@ public sealed class Telemetry(string directory, string url) : IDisposable
     sealed record State(bool Enabled, string? Instance = null, DateTime? LastSentAt = null, string? Forget = null, DateTime? ForgetUntil = null);
     public sealed record Status(bool Available, bool Ask, bool Enabled, DateTime? LastSentAt, string Version);
 
-    readonly string _file = Path.Combine(directory, "participation.json");
-    readonly HttpClient _http = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
+    readonly string _directory;
+    readonly string _url;
+    readonly string _file;
+    readonly HttpClient _http;
     readonly SemaphoreSlim _sending = new(1, 1);
     readonly object _gate = new();
     System.Threading.Timer? _timer;
+
+    public Telemetry(string directory, string url) : this(directory, url, null) { }
+
+    internal Telemetry(string directory, string url, HttpMessageHandler? handler)
+    {
+        _directory = directory;
+        _url = url;
+        _file = Path.Combine(directory, "participation.json");
+        _http = new(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
+    }
 
     public event Action? Changed;
 
@@ -37,12 +49,12 @@ public sealed class Telemetry(string directory, string url) : IDisposable
 
     void Save(State state)
     {
-        lock (_gate) { Directory.CreateDirectory(directory); File.WriteAllText(_file, JsonSerializer.Serialize(state, Json)); }
+        lock (_gate) { Directory.CreateDirectory(_directory); File.WriteAllText(_file, JsonSerializer.Serialize(state, Json)); }
     }
 
     public Status Current
     {
-        get { var s = Load(); return new(url != "", url != "" && s is null, s?.Enabled ?? false, s?.LastSentAt, Version); }
+        get { var s = Load(); return new(_url != "", _url != "" && s is null, s?.Enabled ?? false, s?.LastSentAt, Version); }
     }
 
     /// <summary>Enregistre la réponse, puis envoie ou retire en arrière-plan.</summary>
@@ -67,7 +79,7 @@ public sealed class Telemetry(string directory, string url) : IDisposable
     /// <summary>Envoie ce qui doit l'être. Un échec n'a aucun effet : nouvel essai une heure plus tard.</summary>
     public async Task Sync()
     {
-        if (url == "") return;
+        if (_url == "") return;
         try
         {
             await _sending.WaitAsync();
@@ -95,7 +107,7 @@ public sealed class Telemetry(string directory, string url) : IDisposable
 
     async Task Post(object body)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+        using var request = new HttpRequestMessage(HttpMethod.Post, _url) { Content = JsonContent.Create(body) };
         request.Headers.UserAgent.ParseAdd($"{App}/{Version}");
         using var answer = await _http.SendAsync(request);
         answer.EnsureSuccessStatusCode();

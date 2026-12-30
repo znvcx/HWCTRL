@@ -157,8 +157,18 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
 
     public string ConfigMessage()
     {
-        _autostart ??= demo ? false : SystemIntegration.AutostartEnabled;
-        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart, autostartError = _autostartError, demo, pawnio = SystemIntegration.PawnIoInstalled }, Json);
+        if (_autostart is null)
+        {
+            if (demo) _autostart = false;
+            else
+            {
+                var state = SystemIntegration.AutostartStatus;
+                if (state == SystemIntegration.AutostartState.Enabled) { _autostart = true; _autostartError = null; }
+                else if (state == SystemIntegration.AutostartState.Disabled) { _autostart = false; _autostartError = null; }
+                else _autostartError = "Impossible de vérifier la tâche de démarrage automatique. Vérifiez le Planificateur de tâches Windows.";
+            }
+        }
+        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart ?? false, autostartError = _autostartError, demo, pawnio = SystemIntegration.PawnIoInstalled }, Json);
     }
 
     public string DevicesMessage() => JsonSerializer.Serialize(new { t = "devices", state = backend.State, devices = backend.Devices }, Json);

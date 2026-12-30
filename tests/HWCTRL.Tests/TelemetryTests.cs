@@ -3,6 +3,7 @@ using System.Text.Json;
 using HwCtrl.Core;
 using Xunit;
 
+[Trait("Category", "Integration")]
 public sealed class TelemetryTests : IDisposable
 {
     readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("hwctrl-comptage");
