@@ -1,6 +1,6 @@
 ﻿<#
   Fabrique dist\HWCTRL (dossier prêt à lancer) et dist\HWCTRL.zip (à partager).
-  Le programme est autonome : rien d'autre à installer sur le PC cible, à part le pilote PawnIO.
+  .NET est inclus. Le runtime WebView2 et le pilote PawnIO s'installent séparément s'ils sont absents.
 #>
 param([switch]$NoZip, [string]$Name = 'HWCTRL')
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'

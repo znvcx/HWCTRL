@@ -24,7 +24,7 @@
 2. Installer le pilote [PawnIO](https://pawnio.eu) s'il est absent (le programme le signale).
 3. Lancer `HWCTRL.exe` et accepter la demande d'administrateur, nécessaire pour accéder au matériel.
 
-Rien d'autre à installer : tout est dans le dossier.
+Le dossier inclut .NET. Si HWCTRL signale que « WebView2 Runtime » est absent, installe-le depuis le [site de Microsoft](https://aka.ms/webview2), puis relance HWCTRL.
 
 Windows peut afficher un avertissement SmartScreen : le programme n'est pas signé.
 
