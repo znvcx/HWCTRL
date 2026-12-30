@@ -43,6 +43,22 @@ public class FanTests
         Assert.DoesNotContain("Détail de panne privé", report.ToString());
     }
 
+    [Fact]
+    public void Diagnostic_tests_other_fans_after_a_refused_command()
+    {
+        var src = new FakeSource { Broken = "a" };
+        using var report = new StringWriter();
+        var refused = new HashSet<string>();
+
+        Diagnostic.PushFans(report, src, [Fan("a"), Fan("b")], refused);
+        Diagnostic.PushFans(report, src, [Fan("a"), Fan("b")], refused);
+
+        Assert.Equal(100, src.Duties["b"]);
+        Assert.Equal("a", Assert.Single(refused));
+        Assert.Single(report.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("Commande du ventilateur a refusée (InvalidOperationException", report.ToString());
+    }
+
     [Theory]
     [InlineData(10, 30)] [InlineData(35, 30)] [InlineData(45, 37.5)] [InlineData(85, 100)] [InlineData(120, 100)]
     public void Curve_interpolates_and_clamps(double t, double expected) =>

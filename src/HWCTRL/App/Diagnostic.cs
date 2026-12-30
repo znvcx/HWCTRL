@@ -41,7 +41,8 @@ static class Diagnostic
         foreach (var t in before.Temps) w.WriteLine($"  {t.Value,6:0.0} °C  {t.Name} ({t.Device})");
         Snapshot during;
         bool restored;
-        try { during = Settle(8, () => { foreach (var f in before.Fans) hw.SetDuty(f.Id, 100); }); }
+        var refused = new HashSet<string>();
+        try { during = Settle(8, () => PushFans(w, hw, before.Fans, refused)); }
         finally { restored = RestoreFans(w, hw, before.Fans); }
         if (!restored) return false;
         var after = Settle(9);
@@ -51,7 +52,23 @@ static class Diagnostic
             var (d, a) = (during.Fans.First(x => x.Id == f.Id), after.Fans.First(x => x.Id == f.Id));
             w.WriteLine($"  {f.Name,-18} {f.Rpm,5:0} tr/min {f.Duty,4:0} %  -> {d.Rpm,5:0} tr/min {d.Duty,4:0} %  -> {a.Rpm,5:0} tr/min {a.Duty,4:0} %   {f.Id}");
         }
-        return true;
+        return refused.Count == 0;
+    }
+
+    /// <summary>Met les ventilateurs à fond. Un refus est signalé une fois et n'empêche pas de tester les autres.</summary>
+    internal static void PushFans(TextWriter w, IHardwareSource hw, IReadOnlyList<FanReading> fans, ISet<string> refused)
+    {
+        foreach (var f in fans)
+        {
+            try { hw.SetDuty(f.Id, 100); }
+            catch (Exception e)
+            {
+                if (!refused.Add(f.Id)) continue;
+                var failure = $"Commande du ventilateur {f.Id} refusée ({FormatError(e)}). Fermez les autres logiciels de ventilation, puis relancez la vérification.";
+                Log.Write($"Diagnostic : {failure}");
+                w.WriteLine($"ERREUR ventilateurs : {failure}");
+            }
+        }
     }
 
     internal static bool RestoreFans(TextWriter w, IHardwareSource hw, IReadOnlyList<FanReading> fans)
