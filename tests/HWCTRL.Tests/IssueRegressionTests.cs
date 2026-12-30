@@ -34,6 +34,24 @@ public sealed class IssueRegressionTests
         finally { dir.Delete(recursive: true); }
     }
 
+    [Fact]
+    public void Task_xml_is_locked_only_when_unchanged()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "<Task/>", Encoding.Unicode);
+            Assert.Null(SystemIntegration.LockIfUnchanged(file, "<Autre/>"));
+            using (var locked = SystemIntegration.LockIfUnchanged(file, "<Task/>"))
+            {
+                Assert.NotNull(locked);
+                Assert.Throws<IOException>(() => File.WriteAllText(file, "<Autre/>"));
+                Assert.Equal("<Task/>", File.ReadAllText(file));
+            }
+        }
+        finally { File.Delete(file); }
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("""{"factory":true}""")]

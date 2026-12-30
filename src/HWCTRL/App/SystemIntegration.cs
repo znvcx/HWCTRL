@@ -55,11 +55,28 @@ static class SystemIntegration
                 </Task>
                 """;
             var file = Path.GetTempFileName();
-            try { File.WriteAllText(file, xml, System.Text.Encoding.Unicode); code = Schtasks("/Create", "/TN", Task, "/XML", file, "/F"); }
+            try
+            {
+                File.WriteAllText(file, xml, System.Text.Encoding.Unicode);
+                // %TEMP% est modifiable sans droits administrateur : le fichier reste verrouillé tant que schtasks le lit.
+                using var locked = LockIfUnchanged(file, xml);
+                if (locked is null) { Log.Write("Tâche planifiée : fichier temporaire modifié, création annulée"); return false; }
+                code = Schtasks("/Create", "/TN", Task, "/XML", file, "/F");
+            }
             finally { File.Delete(file); }
         }
         if (code > 0) Log.Write($"Tâche planifiée ({(on ? "création" : "suppression")}) : code {code}");
         return code == 0;
+    }
+
+    /// <summary>Interdit toute écriture ou suppression jusqu'à la libération du flux ; null si le contenu n'est plus celui attendu.</summary>
+    internal static FileStream? LockIfUnchanged(string file, string expected)
+    {
+        var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using (var reader = new StreamReader(stream, System.Text.Encoding.Unicode, true, -1, leaveOpen: true))
+            if (reader.ReadToEnd() == expected) return stream;
+        stream.Dispose();
+        return null;
     }
 
     static int Schtasks(params string[] args)
