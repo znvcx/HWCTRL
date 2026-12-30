@@ -1,0 +1,226 @@
+using System.Text.Json;
+using HwCtrl.App;
+using HwCtrl.Core;
+using HwCtrl.Hardware;
+using HwCtrl.Lighting;
+using Xunit;
+
+public class BridgeTests
+{
+    [Fact]
+    public void Catalog_and_led_previews_share_effect_ids()
+    {
+        using var rig = new Rig();
+        var ready = false;
+        rig.Bridge.Ready += () => ready = true;
+        rig.Bridge.Handle("""{"t":"ready"}""");
+        Assert.True(ready);
+
+        var catalog = Read(rig.Bridge.CatalogMessage(), "catalog");
+        var profiles = catalog.GetProperty("profiles").EnumerateArray().ToArray();
+        Assert.Equal(Catalog.Profiles.Select(p => p.Id), profiles.Select(p => p.GetProperty("id").GetString()));
+        Assert.Equal(Catalog.Profiles[0].Label, profiles[0].GetProperty("label").GetString());
+        Assert.Equal(Catalog.Profiles[0].Hint, profiles[0].GetProperty("hint").GetString());
+        var sources = catalog.GetProperty("sources").EnumerateArray();
+        Assert.Equal(Catalog.Sources.Select(s => (s.Id, s.Label)),
+            sources.Select(s => (s[0].GetString()!, s[1].GetString()!)));
+        var effects = catalog.GetProperty("effects").EnumerateArray().ToArray();
+        Assert.Equal(Catalog.EffectKinds, effects.Select(e => e.GetProperty("id").GetString()));
+        foreach (var (effect, entry) in Catalog.Effects.Zip(effects))
+        {
+            Assert.Equal(effect.Label, entry.GetProperty("label").GetString());
+            Assert.Equal(effect.Options, entry.GetProperty("options").EnumerateArray().Select(o => o.GetString()));
+        }
+
+        var leds = Read(rig.Bridge.LedMessage(), "leds");
+        Assert.Equal(JsonValueKind.Object, leds.GetProperty("devices").ValueKind);
+        Assert.Equal(JsonValueKind.Null, leds.GetProperty("previews").ValueKind);
+        rig.Bridge.Handle("""{"t":"page","page":"light"}""");
+        var previews = Read(rig.Bridge.LedMessage(), "leds").GetProperty("previews");
+        Assert.Equal(Catalog.EffectKinds.Order(), previews.EnumerateObject().Select(p => p.Name).Order());
+        Assert.All(previews.EnumerateObject(), p => Assert.Matches("^[0-9a-f]{120}$", p.Value.GetString()!));
+    }
+
+    [Fact]
+    public void Fan_commands_are_reflected_in_config_and_tick()
+    {
+        using var rig = new Rig();
+        rig.Config.Fans["cpu-fan"] = new FanConfig();
+        rig.Bridge.Handle("""{"t":"profile","name":"balanced"}""");
+        Assert.Equal("balanced", Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config").GetProperty("profile").GetString());
+        rig.Bridge.Handle("""{"t":"fan","id":"cpu-fan","patch":{"mode":"fixed","fixed":120,"min":-5,"name":"CPU"}}""");
+        rig.Bridge.Handle("""{"t":"test","id":"cpu-fan"}""");
+        rig.Bridge.Handle("""{"t":"closeToTray","on":false}""");
+        var message = Read(rig.Bridge.ConfigMessage(), "config");
+        Assert.True(message.GetProperty("demo").GetBoolean());
+        Assert.False(message.GetProperty("autostart").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, message.GetProperty("autostartError").ValueKind);
+        Assert.Equal(SystemIntegration.PawnIoInstalled, message.GetProperty("pawnio").GetBoolean());
+        var config = message.GetProperty("config");
+        Assert.False(config.GetProperty("closeToTray").GetBoolean());
+        Assert.Equal("custom", config.GetProperty("profile").GetString());
+        var fan = config.GetProperty("fans").GetProperty("cpu-fan");
+        Assert.Equal("fixed", fan.GetProperty("mode").GetString());
+        Assert.Equal("CPU", fan.GetProperty("name").GetString());
+        Assert.Equal(100, fan.GetProperty("fixed").GetDouble());
+        Assert.Equal(0, fan.GetProperty("min").GetDouble());
+
+        var snapshot = new Snapshot("Carte mère", new("CPU", 45, 12, null, null), null, new(4, 16, 25),
+            [new("cpu-fan", "Ventilateur CPU", "Carte mère", 800, 35, false)],
+            [new("cpu-sensor", "CPU", "Carte mère", 45)]);
+        var tick = Read(rig.Bridge.TickMessage(snapshot), "tick");
+        Assert.Equal("Carte mère", tick.GetProperty("board").GetString());
+        Assert.Equal(45, tick.GetProperty("cpu").GetProperty("temp").GetDouble());
+        Assert.Equal(JsonValueKind.Null, tick.GetProperty("gpu").ValueKind);
+        Assert.Equal(16, tick.GetProperty("ram").GetProperty("totalGb").GetDouble());
+        Assert.Equal("cpu-sensor", tick.GetProperty("temps")[0].GetProperty("id").GetString());
+        Assert.False(tick.GetProperty("critical").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, tick.GetProperty("error").ValueKind);
+        var reading = Assert.Single(tick.GetProperty("fans").EnumerateArray());
+        Assert.Equal("cpu-fan", reading.GetProperty("id").GetString());
+        Assert.Equal(800, reading.GetProperty("rpm").GetDouble());
+        Assert.Equal(35, reading.GetProperty("duty").GetDouble());
+        Assert.False(reading.GetProperty("isGpu").GetBoolean());
+        Assert.True(reading.GetProperty("testing").GetBoolean());
+        Assert.False(reading.GetProperty("faulty").GetBoolean());
+    }
+
+    [Fact]
+    public void Light_commands_clamp_brightness_and_allow_clearing_an_override()
+    {
+        using var rig = new Rig();
+        rig.Bridge.Handle("""{"t":"light","patch":{"on":false,"brightness":-15}}""");
+        var light = Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config").GetProperty("light");
+        Assert.False(light.GetProperty("on").GetBoolean());
+        Assert.Equal(0, light.GetProperty("brightness").GetDouble());
+        rig.Bridge.Handle("""{"t":"effect","device":"live","effect":{"kind":"breathe","speed":105,"colors":["bad","#112233"],"reverse":true}}""");
+        light = Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config").GetProperty("light");
+        Assert.True(light.GetProperty("on").GetBoolean());
+        Assert.Equal("rainbow", light.GetProperty("effect").GetProperty("kind").GetString());
+        var effect = light.GetProperty("overrides").GetProperty("live");
+        Assert.Equal("breathe", effect.GetProperty("kind").GetString());
+        Assert.Equal(100, effect.GetProperty("speed").GetDouble());
+        Assert.True(effect.GetProperty("reverse").GetBoolean());
+        Assert.Equal("#112233", Assert.Single(effect.GetProperty("colors").EnumerateArray()).GetString());
+        rig.Bridge.Handle("""{"t":"effect","device":"live","effect":null}""");
+        light = Read(rig.Bridge.ConfigMessage(), "config").GetProperty("config").GetProperty("light");
+        Assert.Empty(light.GetProperty("overrides").EnumerateObject());
+    }
+
+    [Theory]
+    [InlineData(-1, 5)]
+    [InlineData(999, 20)]
+    public async Task Zone_commands_only_resize_live_resizable_zones_within_their_bounds(int leds, int expected)
+    {
+        using var rig = new Rig();
+        var devices = Read(rig.Bridge.DevicesMessage(), "devices");
+        Assert.Equal("ready", devices.GetProperty("state").GetString());
+        var device = devices.GetProperty("devices")[0];
+        Assert.Equal("live", device.GetProperty("key").GetString());
+        Assert.True(device.GetProperty("live").GetBoolean());
+        var zone = device.GetProperty("zones")[0];
+        Assert.Equal(3, zone.GetProperty("index").GetInt32());
+        Assert.Equal(10, zone.GetProperty("leds").GetInt32());
+        Assert.Equal(5, zone.GetProperty("min").GetInt32());
+        Assert.Equal(20, zone.GetProperty("max").GetInt32());
+
+        rig.Bridge.Handle("""{"t":"zone","device":"offline","zone":3,"leds":11}""");
+        rig.Bridge.Handle("""{"t":"zone","device":"live","zone":4,"leds":11}""");
+        rig.Bridge.Handle("""{"t":"zone","device":"live","zone":99,"leds":11}""");
+        Assert.Empty(rig.Config.Light.ZoneSizes);
+
+        rig.Bridge.Handle(JsonSerializer.Serialize(new { t = "zone", device = "live", zone = 3, leds }));
+        Assert.Equal(expected, rig.Config.Light.ZoneSizes["live|3"]);
+        Assert.Equal(("live", 3, expected), await rig.Backend.Resized.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 0)]
+    public async Task Rivals_command_reports_the_result(bool on, int suspended)
+    {
+        using var rig = new Rig();
+        if (on)
+        {
+            rig.Config.Light.Suspended["LightingService"] = 2;
+            rig.Config.Light.Suspended["FURYController_Service"] = 2;
+        }
+        var changed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Rivals.Changed += () =>
+        {
+            if (!rig.Rivals.Busy) changed.TrySetResult(rig.Bridge.RivalsMessage());
+        };
+        rig.Bridge.Handle(JsonSerializer.Serialize(new { t = "rivals", on }));
+        var message = Read(await changed.Task.WaitAsync(TimeSpan.FromSeconds(3)), "rivals");
+        Assert.False(message.GetProperty("busy").GetBoolean());
+        Assert.Equal(suspended, message.GetProperty("suspended").GetInt32());
+        var list = message.GetProperty("list").EnumerateArray();
+        if (on)
+        {
+            Assert.Equal(new[] { "aura", "fury" }, list.Select(r => r.GetProperty("id").GetString()));
+            Assert.All(list, r =>
+            {
+                Assert.True(r.GetProperty("fix").GetBoolean());
+                Assert.False(string.IsNullOrEmpty(r.GetProperty("name").GetString()));
+                Assert.Equal(JsonValueKind.Null, r.GetProperty("advice").ValueKind);
+            });
+        }
+        else Assert.Empty(list);
+    }
+
+    static JsonElement Read(string json, string type)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(type, document.RootElement.GetProperty("t").GetString());
+        return document.RootElement.Clone();
+    }
+
+    sealed class Rig : IDisposable
+    {
+        public AppConfig Config { get; } = new();
+        public BackendStub Backend { get; } = new();
+        public Rivals Rivals { get; }
+        public Bridge Bridge { get; }
+        readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("hwctrl-bridge");
+        readonly HardwareLoop _hardware;
+        readonly LightEngine _light;
+
+        public Rig()
+        {
+            _hardware = new HardwareLoop(new DemoSource(), Config);
+            _light = new LightEngine(Backend, Config, () => _hardware.Last);
+            Rivals = new Rivals(Config, demo: true);
+            Bridge = new Bridge(new ConfigStore(_directory.FullName), Config, _hardware, Backend, _light, Rivals, demo: true);
+        }
+
+        public void Dispose()
+        {
+            Bridge.Dispose();
+            Rivals.Dispose();
+            _light.Dispose();
+            _hardware.Dispose();
+            Backend.Dispose();
+            _directory.Delete(recursive: true);
+        }
+    }
+
+    sealed class BackendStub : ILightBackend
+    {
+        public BackendState State => BackendState.Ready;
+        public IReadOnlyList<LightDevice> Devices { get; } =
+        [
+            new(0, "live", "Carte mère", "Motherboard", true, [new(3, "ARGB", 10, 5, 20), new(4, "Fixe", 4, 4, 4)]),
+            new(1, "offline", "Souris", "Mouse", false, [new(3, "LED", 10, 5, 20)]),
+        ];
+        public TaskCompletionSource<(string Device, int Zone, int Leds)> Resized { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public event Action? Changed;
+        public void Start() => Changed?.Invoke();
+        public void Rescan() => Changed?.Invoke();
+        public void Resize(LightDevice device, LightZone zone, int leds) => Resized.TrySetResult((device.Key, zone.Index, leds));
+        public void Push(LightDevice device, ReadOnlySpan<Rgb> leds) { }
+        public void TakeOver() { }
+        public void Hold(LightDevice device) { }
+        public void Dispose() { }
+    }
+}

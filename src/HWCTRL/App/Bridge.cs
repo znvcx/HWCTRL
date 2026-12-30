@@ -125,7 +125,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
 
     void ResizeZone(string key, int zone, int leds)
     {
-        var d = backend.Devices.FirstOrDefault(x => x.Key == key);
+        var d = backend.Devices.FirstOrDefault(x => x.Live && x.Key == key);
         var z = d?.Zones.FirstOrDefault(x => x.Index == zone);
         if (d is null || z is null || !z.Resizable) return;
         leds = Math.Clamp(leds, z.Min, z.Max);
