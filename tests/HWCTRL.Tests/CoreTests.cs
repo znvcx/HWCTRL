@@ -488,6 +488,14 @@ public class LightEngineTests
         backend.Dispose();
         backend.Dispose();
     }
+
+    [Fact]
+    public void OpenRgbBackend_only_accumulates_failures_that_are_close_together()
+    {
+        Assert.Equal(5, OpenRgbBackend.NextFailures(4, TimeSpan.Zero));
+        Assert.Equal(5, OpenRgbBackend.NextFailures(4, TimeSpan.FromMinutes(5)));
+        Assert.Equal(1, OpenRgbBackend.NextFailures(4, TimeSpan.FromHours(2)));
+    }
 }
 
 public class TemperatureServerTests

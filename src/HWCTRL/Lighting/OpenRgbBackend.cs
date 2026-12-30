@@ -70,15 +70,17 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
         var failures = 0;
         while (!_stop.IsCancellationRequested)
         {
+            var since = new Stopwatch();
             try
             {
                 Set(BackendState.Starting, []);
                 Launch();
-                var since = Stopwatch.StartNew();
+                since.Start();
                 Watch();
-                failures = since.Elapsed.TotalMinutes > 5 || _restart ? 0 : failures + 1;
+                // Watch ne revient normalement que pour une relance demandée ou un arrêt.
+                failures = 0;
             }
-            catch (Exception e) { failures++; Log.Write("Moteur RGB", e); }
+            catch (Exception e) { failures = NextFailures(failures, since.Elapsed); Log.Write("Moteur RGB", e); }
             _restart = false;
             Close();
             if (_stop.IsCancellationRequested) return;
@@ -91,6 +93,9 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
             else if (failures > 0) _stop.Token.WaitHandle.WaitOne(2000);
         }
     }
+
+    /// <summary>Seuls les échecs rapprochés s'additionnent : après cinq minutes de marche, le décompte repart.</summary>
+    internal static int NextFailures(int failures, TimeSpan uptime) => uptime > TimeSpan.FromMinutes(5) ? 1 : failures + 1;
 
     void Launch()
     {
