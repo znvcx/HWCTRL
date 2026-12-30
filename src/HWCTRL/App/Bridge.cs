@@ -90,11 +90,20 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
 
     void PatchLight(JsonObject patch)
     {
+        bool? on = null;
+        double? brightness = null;
+        if (patch["on"] is { } onNode) on = onNode.GetValue<bool>();
+        if (patch["brightness"] is { } bNode)
+        {
+            var value = bNode.GetValue<double>();
+            if (!double.IsFinite(value)) throw new FormatException("Luminosité invalide");
+            brightness = Math.Clamp(value, 0, 100);
+        }
         lock (config.Sync)
         {
             var l = config.Light;
-            if (patch["on"] is { } on) l.On = on.GetValue<bool>();
-            if (patch["brightness"] is { } b) l.Brightness = Math.Clamp(b.GetValue<double>(), 0, 100);
+            if (on is { } v) l.On = v;
+            if (brightness is { } b) l.Brightness = b;
         }
         Touch();
     }

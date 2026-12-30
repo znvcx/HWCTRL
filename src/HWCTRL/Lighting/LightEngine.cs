@@ -36,7 +36,14 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
     }
 
     /// <summary>Fait clignoter une zone en blanc, le reste éteint, pour savoir à quoi elle correspond dans le boîtier.</summary>
-    public void Identify(string device, int zone) => _spot = new(device, zone, _clock.Elapsed.TotalSeconds);
+    public void Identify(string device, int zone)
+    {
+        if (!CanIdentify(device, zone)) return;
+        _spot = new(device, zone, _clock.Elapsed.TotalSeconds);
+    }
+
+    bool CanIdentify(string device, int zone) =>
+        backend.Devices.Any(d => d.Live && d.Key == device && d.Zones.Any(z => z.Index == zone && z.Leds > 0));
 
     void Run()
     {
@@ -54,7 +61,7 @@ public sealed class LightEngine(ILightBackend backend, AppConfig config, Func<Sn
         var s = readings();
         _smoothed.Clear();
         double? ReadSmooth(string source) => _smoothed.TryGetValue(source, out var v) ? v : _smoothed[source] = Smooth(source, s);
-        if (_spot is { } old && now - old.Start > Spot.Length) _spot = null;
+        if (_spot is { } old && (now - old.Start > Spot.Length || !CanIdentify(old.Device, old.Zone))) _spot = null;
         var spot = _spot;
         var frame = new Dictionary<string, Rgb[][]>();
         foreach (var d in backend.Devices)

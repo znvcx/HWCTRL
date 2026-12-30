@@ -107,6 +107,21 @@ public class BridgeTests
         Assert.Empty(light.GetProperty("overrides").EnumerateObject());
     }
 
+    [Fact]
+    public void Invalid_light_patch_does_not_partially_update_config()
+    {
+        using var rig = new Rig();
+        rig.Config.Light.On = true;
+        rig.Config.Light.Brightness = 65;
+        rig.Config.Light.Touched = false;
+
+        Assert.ThrowsAny<Exception>(() => rig.Bridge.Handle("""{"t":"light","patch":{"on":false,"brightness":"invalide"}}"""));
+
+        Assert.True(rig.Config.Light.On);
+        Assert.Equal(65, rig.Config.Light.Brightness);
+        Assert.False(rig.Config.Light.Touched);
+    }
+
     [Theory]
     [InlineData(-1, 5)]
     [InlineData(999, 20)]

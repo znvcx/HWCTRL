@@ -333,7 +333,7 @@ public class LightEngineTests
         public readonly List<(string Key, Rgb[] Leds)> Sent = [];
         public readonly List<string> Held = [];
         public BackendState State => BackendState.Ready;
-        public IReadOnlyList<LightDevice> Devices { get; } =
+        public IReadOnlyList<LightDevice> Devices { get; init; } =
         [
             new(0, "ram", "RAM", "Dram", true, [new(0, "1", 2, 2, 2)]),
             new(1, "mouse", "Souris", "Mouse", true, [new(0, "1", 2, 2, 2), new(1, "2", 2, 2, 2)]),
@@ -373,6 +373,34 @@ public class LightEngineTests
         var r = Play(new() { Light = { On = true, Touched = true, Effect = new() { Kind = "rainbow" } } }, e => e.Identify("mouse", 1));
         Assert.Equal([default, default, white, white], r.Sent.First(x => x.Key == "mouse").Leds);
         Assert.All(r.Sent.First(x => x.Key == "ram").Leds, c => Assert.Equal(default, c));
+    }
+
+    [Theory]
+    [InlineData("missing", 0)]
+    [InlineData("mouse", 99)]
+    [InlineData("offline", 0)]
+    [InlineData("empty", 0)]
+    public void Identify_ignores_unavailable_or_empty_zones(string device, int zone)
+    {
+        var r = new Recorder
+        {
+            Devices =
+            [
+                new(0, "mouse", "Souris", "Mouse", true, [new(0, "1", 2, 2, 2)]),
+                new(1, "offline", "Clavier", "Keyboard", false, [new(0, "1", 2, 2, 2)]),
+                new(2, "empty", "Vide", "Strip", true, [new(0, "1", 0, 0, 0)]),
+            ],
+        };
+        var cfg = new AppConfig { Light = { On = true, Touched = true, Effect = new() { Kind = "static", Colors = ["#00FF00"] } } };
+        using (var e = new LightEngine(r, cfg, () => Snapshot.Empty))
+        {
+            e.Identify(device, zone);
+            e.Start();
+            Thread.Sleep(250);
+        }
+        var mouseFrames = r.Sent.Where(x => x.Key == "mouse").ToList();
+        Assert.NotEmpty(mouseFrames);
+        Assert.All(mouseFrames.First().Leds, c => Assert.Equal(new Rgb(0, 255, 0), c));
     }
 
     [Fact]

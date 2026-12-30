@@ -4,7 +4,17 @@
 #>
 param([switch]$NoZip, [string]$Name = 'HWCTRL')
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-$root = $PSScriptRoot; $out = "$root\dist\$Name"; $cache = "$root\.cache"
+$root = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Name) -or $Name -in '.', '..' -or $Name -match '[\\/:*?"<>|\[\]]' -or $Name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $Name -ne $Name.Trim() -or $Name.EndsWith('.')) {
+    throw "Nom de dossier de publication invalide : '$Name'"
+}
+$dist = [IO.Path]::GetFullPath((Join-Path $root 'dist'))
+$out = [IO.Path]::GetFullPath((Join-Path $dist $Name))
+$distNorm = $dist.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+if (-not $out.StartsWith($distNorm + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or -not ([IO.Path]::GetDirectoryName($out).Equals($distNorm, [StringComparison]::OrdinalIgnoreCase))) {
+    throw "Le dossier de sortie doit se trouver directement dans '$dist' : '$out'"
+}
+$cache = "$root\.cache"
 $local = "$env:LOCALAPPDATA\Microsoft\dotnet\dotnet.exe"
 $dotnet = if (Test-Path $local) { $local } else { 'dotnet' }
 
@@ -17,7 +27,7 @@ if (-not (Test-Path $zip)) { & curl.exe -fsSL -o $zip $url; if ($LASTEXITCODE) {
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha) { throw "Empreinte d'OpenRGB inattendue : supprimez $zip et recommencez" }
 
 if (Get-Process HWCTRL -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path -like "$out\*" }) { if ($Name -eq 'HWCTRL') { throw 'HWCTRL est ouvert : quittez-le depuis la zone de notification, ou choisissez un autre dossier avec -Name' } }
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 & $dotnet publish "$root\src\HWCTRL" -c Release -r win-x64 --self-contained true -o $out -v q --nologo -p:DebugType=none
 if ($LASTEXITCODE) { throw 'La compilation a échoué' }
 
@@ -27,8 +37,9 @@ New-Item -ItemType Directory -Force $tmp, "$out\engine" | Out-Null
 Move-Item (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName "$out\engine\OpenRGB"
 Copy-Item "$root\LICENCES.md", "$root\README.md" $out
 if (-not $NoZip) {
-    Remove-Item "$root\dist\$Name.zip" -ErrorAction SilentlyContinue
-    & "$env:SystemRoot\System32\tar.exe" -a -cf "$root\dist\$Name.zip" -C "$root\dist" $Name
+    $zipOut = [IO.Path]::GetFullPath((Join-Path $dist "$Name.zip"))
+    if (Test-Path -LiteralPath $zipOut) { Remove-Item -LiteralPath $zipOut -ErrorAction SilentlyContinue }
+    & "$env:SystemRoot\System32\tar.exe" -a -cf $zipOut -C $dist $Name
     if ($LASTEXITCODE) { throw "Création de l'archive ZIP impossible" }
 }
 '{0:N0} Mo dans {1}' -f ((Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), $out
