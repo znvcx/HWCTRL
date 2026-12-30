@@ -216,17 +216,9 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     public void Push(LightDevice d, ReadOnlySpan<Rgb> leds)
     {
         if (!d.Live || leds.Length == 0 || Volatile.Read(ref _disposed) != 0) return;
-        _epochs.TryGetValue(d, out var epoch);
         var colors = new Color[leds.Length];
         for (var i = 0; i < leds.Length; i++) colors[i] = new Color(leds[i].R, leds[i].G, leds[i].B);
-        lock (_sendGate)
-        {
-            if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d, epoch);
-            item.Device = d;
-            item.Epoch = epoch;
-            item.Colors = colors;
-        }
-        _sendSignal.Set();
+        Enqueue(d, item => item.Colors = colors);
     }
 
     public void TakeOver()
@@ -239,13 +231,19 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     public void Hold(LightDevice d)
     {
         if (!d.Live || Volatile.Read(ref _disposed) != 0) return;
+        Enqueue(d, item => item.Hold = true);
+    }
+
+    /// <summary>Complète l'envoi en attente d'un appareil : couleurs et rappel du mode direct s'y cumulent.</summary>
+    void Enqueue(LightDevice d, Action<PendingFrame> fill)
+    {
         _epochs.TryGetValue(d, out var epoch);
         lock (_sendGate)
         {
             if (!_pending.TryGetValue(d.Key, out var item)) _pending[d.Key] = item = new(d, epoch);
             item.Device = d;
             item.Epoch = epoch;
-            item.Hold = true;
+            fill(item);
         }
         _sendSignal.Set();
     }
