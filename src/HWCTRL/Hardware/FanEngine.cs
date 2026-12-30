@@ -131,9 +131,9 @@ public sealed class FanEngine(IHardwareSource source, AppConfig config)
     {
         lock (config.Sync)
         {
-            foreach (var id in _held)
-                try { source.Release(id); } catch (Exception e) { Log.Write($"Libération de {id} impossible", e); }
-            _held.Clear(); _tests.Clear(); _regulators.Clear();
+            foreach (var id in _held.ToArray())
+                try { source.Release(id); _held.Remove(id); } catch (Exception e) { Log.Write($"Libération de {id} impossible", e); }
+            _tests.Clear(); _regulators.Clear();
         }
     }
 }

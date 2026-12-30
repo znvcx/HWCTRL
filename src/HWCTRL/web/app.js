@@ -3,7 +3,7 @@ const PAGES = { overview: 'Vue d’ensemble', fans: 'Ventilation', light: 'Lumi�
 let PROFILES = [], PROFILE_HINTS = {}, SOURCES = [], EFFECTS = {};
 const TYPES = { Motherboard: 'Carte mère', Dram: 'Mémoire', Gpu: 'Carte graphique', Cooler: 'Refroidissement', Ledstrip: 'Bande LED', Keyboard: 'Clavier', Mouse: 'Souris', Mousemat: 'Tapis', Headset: 'Casque' };
 
-const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 } };
+const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0 }, telemetry: null };
 let live = [], onLeds = null, dragging = false, stale = false;
 const main = document.getElementById('main');
 const hasFocus = () => !!main.querySelector('input:focus, select:focus');
@@ -309,19 +309,57 @@ function system() {
       h('section', { class: 'stack' }, h('h2', {}, 'Programme'),
         toggle('Démarrer avec Windows', S.demo ? 'Désactivé en mode démonstration.' : 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on }), S.demo),
         S.autostartError && h('p', { class: 'note' }, S.autostartError),
-        toggle('Continuer en arrière-plan à la fermeture', 'Sinon, fermer la fenêtre rend les ventilateurs au BIOS.', S.config.closeToTray, on => send({ t: 'closeToTray', on })))),
+        toggle('Continuer en arrière-plan à la fermeture', 'Sinon, fermer la fenêtre rend les ventilateurs au BIOS.', S.config.closeToTray, on => send({ t: 'closeToTray', on }))),
+      participation()),
     h('section', { class: 'stack' }, h('h2', {}, 'Températures'), h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Sonde'), h('th', {}, 'Composant'), h('th', {}, 'Valeur'))), temps)),
   ];
+}
+
+/* ---------- Participation ---------- */
+const participate = on => send({ t: 'participate', on });
+const facts = () => h('dl', { class: 'facts' },
+  h('div', {}, h('dt', {}, 'Logiciel'), h('dd', {}, 'HWCTRL ' + S.telemetry.version)),
+  h('div', {}, h('dt', {}, 'Numéro de l’installation'), h('dd', {}, 'tiré au hasard, pour ne pas vous compter deux fois')));
+const privacy = () => h('p', { class: 'muted small' }, 'Comme pour toute connexion, ping.zrx.one voit passer votre adresse IP. Elle n’est pas enregistrée avec ces chiffres. Les totaux sont publics : ',
+  h('button', { class: 'link', 'data-key': 'figures', onclick: () => send({ t: 'figures' }) }, 'les voir'), '.');
+
+/** La question du premier lancement, seule à l'écran. */
+function question() {
+  const answer = on => e => { for (const b of e.target.parentElement.children) b.disabled = true; participate(on); };
+  return [h('section', { class: 'question stack' },
+    h('h1', { tabindex: -1 }, 'Voulez-vous être compté parmi les utilisateurs ?'),
+    h('p', {}, 'HWCTRL est un logiciel libre : personne ne sait combien de gens s’en servent. Avec votre accord, il envoie ceci à ping.zrx.one, une fois par semaine au plus :'),
+    facts(),
+    h('p', {}, h('strong', {}, 'Ça ne révèle pas grand-chose.'), ' Ni votre nom, ni vos composants, ni vos températures.'),
+    h('p', {}, h('strong', {}, 'C’est utile à la communauté.'), ' On voit que le projet sert vraiment, et quelles versions sont encore installées.'),
+    h('p', {}, h('strong', {}, 'Vous pouvez arrêter à tout moment'), ' dans la page Matériel. Votre installation est alors retirée des chiffres.'),
+    h('div', { class: 'row' }, h('button', { class: 'btn main', 'data-key': 'yes', onclick: answer(true) }, 'Oui, participer'), h('button', { class: 'btn', 'data-key': 'no', onclick: answer(false) }, 'Non merci')),
+    privacy())];
+}
+
+function participation() {
+  const s = S.telemetry; if (!s?.available) return null;
+  const last = s.lastSentAt ? `Dernier envoi le ${new Date(s.lastSentAt).toLocaleDateString('fr-FR', { dateStyle: 'long' })}.` : 'Le premier envoi n’est pas encore passé.';
+  return h('section', { class: 'stack' }, h('h2', {}, 'Participation'),
+    toggle('Être compté parmi les utilisateurs', s.enabled ? last : 'Rien n’est envoyé.', s.enabled, participate),
+    h('p', { class: 'muted small' }, 'Une fois par semaine au plus, HWCTRL envoie son nom, sa version et un numéro tiré au hasard. Rien sur vous ni sur votre PC.'), privacy());
 }
 
 /* ---------- Affichage ---------- */
 const VIEWS = { overview, fans, light, system };
 function render() {
-  if (!S.config) return;
+  if (!S.config || !S.telemetry) return;
   if (dragging) { stale = true; return; }
   stale = false;
   const focus = document.activeElement?.dataset?.key, scroll = main.scrollTop;
   live = []; onLeds = null;
+  const ask = S.telemetry.ask, entering = ask && !document.body.classList.contains('asking');
+  document.body.classList.toggle('asking', ask);
+  if (ask) {
+    if (!entering) return; // déjà à l'écran : les mesures qui arrivent ne la redessinent pas
+    main.replaceChildren(...question());
+    return main.querySelector('h1').focus();
+  }
   document.getElementById('nav').replaceChildren(...Object.entries(PAGES).map(([id, name]) => h('a', { href: '#' + id, 'data-key': 'nav-' + id, 'aria-current': id === S.page && 'page' }, name)));
   main.replaceChildren(...VIEWS[S.page]().filter(Boolean));
   main.scrollTop = scroll;
@@ -344,7 +382,8 @@ function receive(m) {
     const same = S.config && JSON.stringify([S.config, S.autostart, S.autostartError, S.demo, S.pawnio]) === JSON.stringify([m.config, m.autostart, m.autostartError ?? null, !!m.demo, m.pawnio]);
     Object.assign(S, { config: m.config, autostart: m.autostart, autostartError: m.autostartError ?? null, demo: !!m.demo, pawnio: m.pawnio });
     if (!same && !main.querySelector('input[type=range]:active, input[type=color]:focus')) render();
-  } else if (m.t === 'rivals') { S.rivals = m; if (!hasFocus()) render(); else stale = true; }
+  } else if (m.t === 'telemetry') { S.telemetry = m; render(); }
+  else if (m.t === 'rivals') { S.rivals = m; if (!hasFocus()) render(); else stale = true; }
   else if (m.t === 'devices') { S.devices = m.devices; S.state = m.state; if (!hasFocus()) render(); else stale = true; }
   else if (m.t === 'tick') {
     S.tick = m;

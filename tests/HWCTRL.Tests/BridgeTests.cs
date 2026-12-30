@@ -42,6 +42,20 @@ public class BridgeTests
     }
 
     [Fact]
+    public void Participation_is_asked_until_answered()
+    {
+        using var rig = new Rig();
+        Assert.True(Read(rig.Bridge.TelemetryMessage(), "telemetry").GetProperty("ask").GetBoolean());
+        var changed = 0;
+        rig.Telemetry.Changed += () => changed++;
+        rig.Bridge.Handle("""{"t":"participate","on":false}""");
+        var message = Read(rig.Bridge.TelemetryMessage(), "telemetry");
+        Assert.False(message.GetProperty("ask").GetBoolean());
+        Assert.False(message.GetProperty("enabled").GetBoolean());
+        Assert.Equal(1, changed);
+    }
+
+    [Fact]
     public void Fan_commands_are_reflected_in_config_and_tick()
     {
         using var rig = new Rig();
@@ -196,6 +210,7 @@ public class BridgeTests
         public BackendStub Backend { get; } = new();
         public Rivals Rivals { get; }
         public Bridge Bridge { get; }
+        public Telemetry Telemetry { get; }
         readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("hwctrl-bridge");
         readonly HardwareLoop _hardware;
         readonly LightEngine _light;
@@ -205,12 +220,14 @@ public class BridgeTests
             _hardware = new HardwareLoop(new DemoSource(), Config);
             _light = new LightEngine(Backend, Config, () => _hardware.Last);
             Rivals = new Rivals(Config, demo: true);
-            Bridge = new Bridge(new ConfigStore(_directory.FullName), Config, _hardware, Backend, _light, Rivals, demo: true);
+            Telemetry = new Telemetry(_directory.FullName, "http://127.0.0.1:9/"); // personne n'écoute : rien ne sort
+            Bridge = new Bridge(new ConfigStore(_directory.FullName), Config, _hardware, Backend, _light, Rivals, Telemetry, demo: true);
         }
 
         public void Dispose()
         {
             Bridge.Dispose();
+            Telemetry.Dispose();
             Rivals.Dispose();
             _light.Dispose();
             _hardware.Dispose();

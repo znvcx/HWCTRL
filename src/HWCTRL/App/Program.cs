@@ -40,6 +40,9 @@ static class Program
         using var light = new LightEngine(backend, config, () => hardware.Last);
         using var temperatures = new TemperatureServer(() => hardware.Last, options.Demo ? TemperatureServer.DemoPort : TemperatureServer.Port);
 
+        // Vide en démonstration : ni question, ni envoi.
+        using var telemetry = new Telemetry(data, Environment.GetEnvironmentVariable("HWCTRL_PING_URL") ?? (options.Demo ? "" : Telemetry.PublicPage));
+
         // En cas de plantage, les ventilateurs repassent sous le contrôle du BIOS avant tout le reste.
         AppDomain.CurrentDomain.UnhandledException += (_, e) => { Log.Write("Plantage", e.ExceptionObject as Exception); hardware.Dispose(); };
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -48,8 +51,8 @@ static class Program
         var running = Path.Combine(data, "running");
         if (!options.Demo) { File.WriteAllText(running, Environment.ProcessId.ToString()); Watchdog.Launch(options.DataDirectory); }
 
-        hardware.Start(); backend.Start(); light.Start(); temperatures.Start();
-        using (var form = new MainForm(store, config, hardware, backend, light, rivals, options, wake)) { rivals.Start(); Application.Run(form); }
+        hardware.Start(); backend.Start(); light.Start(); temperatures.Start(); telemetry.Start();
+        using (var form = new MainForm(store, config, hardware, backend, light, rivals, telemetry, options, wake)) { rivals.Start(); Application.Run(form); }
 
         hardware.Dispose();
         try { store.Save(config); File.Delete(running); } catch (IOException e) { Log.Write("Fermeture", e); }

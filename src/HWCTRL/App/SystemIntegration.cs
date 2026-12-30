@@ -17,6 +17,8 @@ static class SystemIntegration
 
     public static void OpenPawnIoPage() => Process.Start(new ProcessStartInfo("https://pawnio.eu/") { UseShellExecute = true })?.Dispose();
 
+    public static void OpenFiguresPage() => Process.Start(new ProcessStartInfo(HwCtrl.Core.Telemetry.PublicPage) { UseShellExecute = true })?.Dispose();
+
     public static bool AutostartEnabled => Schtasks("/Query", "/TN", Task) == 0;
 
     /// <summary>

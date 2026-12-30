@@ -23,10 +23,10 @@ sealed partial class MainForm : Form
     Task? _initWebTask;
     bool _quit, _ready, _startHidden;
 
-    public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Options options, WaitHandle wake)
+    public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, Options options, WaitHandle wake)
     {
         (_config, _hardware, _backend, _options) = (config, hardware, backend, options);
-        _bridge = new Bridge(store, config, hardware, backend, light, rivals, options.Demo);
+        _bridge = new Bridge(store, config, hardware, backend, light, rivals, telemetry, options.Demo);
         _startHidden = options.Tray;
 
         Text = "HWCTRL";
@@ -46,6 +46,7 @@ sealed partial class MainForm : Form
         _bridge.Ready += OnReady;
         rivals.Changed += () => { _bridge.Persist(); Post(() => Send(_bridge.RivalsMessage())); };
         rivals.Cleared += backend.Rescan;
+        telemetry.Changed += () => Post(() => Send(_bridge.TelemetryMessage()));
         _leds.Tick += (_, _) => { if (Shown_() && _bridge.Page is "overview" or "fans" or "light") Send(_bridge.LedMessage()); };
         SystemEvents.PowerModeChanged += OnPower;
         SystemEvents.SessionEnding += OnSessionEnding;
@@ -148,6 +149,7 @@ sealed partial class MainForm : Form
     {
         _ready = true;
         Send(_bridge.CatalogMessage());
+        Send(_bridge.TelemetryMessage());
         Send(_bridge.ConfigMessage());
         Send(_bridge.DevicesMessage());
         Send(_bridge.RivalsMessage());

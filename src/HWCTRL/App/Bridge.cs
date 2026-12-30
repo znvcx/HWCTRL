@@ -7,7 +7,7 @@ using HwCtrl.Lighting;
 namespace HwCtrl.App;
 
 /// <summary>Traduit les actions de l'interface en changements de configuration, et l'état en messages JSON.</summary>
-sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, bool demo = false) : IDisposable
+sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, bool demo = false) : IDisposable
 {
     static readonly JsonSerializerOptions Json = ConfigStore.Json;
     readonly object _saveGate = new();
@@ -40,6 +40,8 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             case "rescan": backend.Rescan(); return;
             case "identify": light.Identify(Text("device"), m["zone"]!.GetValue<int>()); return;
             case "rivals": if (m["on"]!.GetValue<bool>()) rivals.Restore(); else rivals.Disable(); return;
+            case "participate": _ = telemetry.Set(m["on"]!.GetValue<bool>()); return;
+            case "figures": SystemIntegration.OpenFiguresPage(); return;
             case "pawnio": SystemIntegration.OpenPawnIoPage(); return;
             case "closeToTray": lock (config.Sync) config.CloseToTray = m["on"]!.GetValue<bool>(); break;
             case "autostart":
@@ -161,6 +163,12 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     {
         int suspended; lock (config.Sync) suspended = config.Light.Suspended.Count;
         return JsonSerializer.Serialize(new { t = "rivals", list = rivals.Active, busy = rivals.Busy, suspended }, Json);
+    }
+
+    public string TelemetryMessage()
+    {
+        var s = telemetry.Current;
+        return JsonSerializer.Serialize(new { t = "telemetry", s.Available, s.Ask, s.Enabled, s.LastSentAt, s.Version }, Json);
     }
 
     public string CatalogMessage() => JsonSerializer.Serialize(Catalog.ToMessage(), Json);

@@ -197,6 +197,24 @@ public class FanTests
         e.ReleaseAll();
         Assert.Equal(["a", "b"], src.Released.Order());
     }
+
+    [Fact]
+    public void Failed_global_release_is_retried_when_sensor_is_missing()
+    {
+        var (src, cfg) = (new FakeSource(), new AppConfig());
+        cfg.Fans["a"] = new() { Mode = FanMode.Curve, Source = "cpu.temp" };
+        var e = new FanEngine(src, cfg);
+        e.Tick(Snap(60, null, Fan()), 1, Now);
+
+        src.FailRelease = true;
+        e.ReleaseAll();
+        Assert.True(src.Duties.ContainsKey("a"));
+
+        src.FailRelease = false;
+        e.Tick(Snap(null, null, Fan()), 1, Now.AddSeconds(1));
+        Assert.Equal(["a"], src.Released);
+        Assert.Empty(src.Duties);
+    }
 }
 
 public class LightTests
