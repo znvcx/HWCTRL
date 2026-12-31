@@ -46,7 +46,12 @@ function rotor() {
 }
 // Chaque rotor prend la couleur d'une LED réelle, réparties le long de tout l'éclairage.
 function tintRotors(hex) {
-  const list = [...rotors].filter(r => r.el.isConnected), n = hex.length / 6;
+  const list = [];
+  for (const r of rotors) {
+    if (!r.el.isConnected) { rotors.delete(r); continue; }
+    list.push(r);
+  }
+  const n = hex.length / 6;
   list.forEach((r, i) => {
     const o = Math.floor((i + 0.5) / list.length * n) * 6, v = n ? parseInt(hex.slice(o, o + 6), 16) : 0;
     const c = [v >> 16, v >> 8 & 255, v & 255], peak = Math.max(...c);
@@ -57,8 +62,10 @@ function tintRotors(hex) {
 let before = performance.now();
 (function turn(now) {
   const dt = Math.min(0.1, (now - before) / 1000); before = now;
-  if (!still.matches) for (const r of rotors) {
+  const animate = !still.matches;
+  for (const r of rotors) {
     if (!r.el.isConnected) { rotors.delete(r); continue; }
+    if (!animate) continue;
     r.shown += (r.rpm - r.shown) * Math.min(1, dt * 2);
     r.angle = (r.angle + r.shown * 0.16 * dt) % 360;
     r.spin.style.transform = `rotate(${r.angle}deg)`;
