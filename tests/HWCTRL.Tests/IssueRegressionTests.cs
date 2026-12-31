@@ -293,6 +293,103 @@ public sealed class IssueRegressionTests
     }
 
     [Fact]
+    public async Task Telemetry_save_replaces_file_atomically_via_temp_file()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-tel-atomic");
+        try
+        {
+            var renamedFromTmp = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var watcher = new FileSystemWatcher(dir.FullName)
+            {
+                NotifyFilter = NotifyFilters.FileName,
+                EnableRaisingEvents = true,
+            };
+            watcher.Renamed += (_, e) =>
+            {
+                if (string.Equals(e.Name, "participation.json", StringComparison.OrdinalIgnoreCase) &&
+                    e.OldName is not null &&
+                    e.OldName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    renamedFromTmp.TrySetResult(true);
+                }
+            };
+
+            var handler = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json"),
+            }));
+            using var telemetry = new Telemetry(dir.FullName, "https://example.invalid/ping", handler);
+            await telemetry.Set(true);
+
+            var completed = await Task.WhenAny(renamedFromTmp.Task, Task.Delay(2000));
+            Assert.Same(renamedFromTmp.Task, completed);
+            Assert.True(await renamedFromTmp.Task);
+            Assert.Empty(Directory.GetFiles(dir.FullName, "*.tmp"));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task Telemetry_two_instances_concurrent_set_and_sync_do_not_collide_on_temp_file()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-tel-two");
+        try
+        {
+            var file = Path.Combine(dir.FullName, "participation.json");
+            File.WriteAllText(file, """{"enabled":true,"instance":"inst-1"}""");
+
+            var pingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var forgetBodies = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+            var slowPingHandler = new StubHandler(async req =>
+            {
+                var body = req.Content is null ? "" : await req.Content.ReadAsStringAsync();
+                if (body.Contains("retirer", StringComparison.Ordinal)) forgetBodies.Add(body);
+                else
+                {
+                    pingStarted.TrySetResult();
+                    await releasePing.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json"),
+                };
+            });
+
+            var fastHandler = new StubHandler(async req =>
+            {
+                var body = req.Content is null ? "" : await req.Content.ReadAsStringAsync();
+                if (body.Contains("retirer", StringComparison.Ordinal)) forgetBodies.Add(body);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json"),
+                };
+            });
+
+            using var instanceA = new Telemetry(dir.FullName, "https://example.invalid/ping", fastHandler);
+            using var instanceB = new Telemetry(dir.FullName, "https://example.invalid/ping", slowPingHandler);
+
+            var syncB = instanceB.Sync();
+            await pingStarted.Task;
+
+            var setA = instanceA.Set(false);
+            releasePing.SetResult();
+            await Task.WhenAll(setA, syncB);
+
+            Assert.Null(instanceA.Current.Error);
+            Assert.False(instanceA.Current.Enabled);
+            Assert.Contains(forgetBodies, b => b.Contains("inst-1", StringComparison.Ordinal));
+            Assert.Empty(Directory.GetFiles(dir.FullName, "*.tmp"));
+
+            using var reloaded = new Telemetry(dir.FullName, "https://example.invalid/ping", fastHandler);
+            Assert.False(reloaded.Current.Enabled);
+            Assert.False(reloaded.Current.Ask);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Diagnostic_reports_already_running_error()
     {
         var dir = Directory.CreateTempSubdirectory("hwctrl-diag");

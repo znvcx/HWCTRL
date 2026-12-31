@@ -51,7 +51,20 @@ public sealed class Telemetry : IDisposable
 
     void Save(State state)
     {
-        lock (_gate) { Directory.CreateDirectory(_directory); File.WriteAllText(_file, JsonSerializer.Serialize(state, Json)); }
+        var tmp = Path.Combine(_directory, $".{Path.GetFileName(_file)}.{Guid.NewGuid():N}.tmp");
+        lock (_gate)
+        {
+            Directory.CreateDirectory(_directory);
+            try
+            {
+                File.WriteAllText(tmp, JsonSerializer.Serialize(state, Json));
+                File.Move(tmp, _file, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+            }
+        }
     }
 
     public Status Current
