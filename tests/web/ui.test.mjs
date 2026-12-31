@@ -44,12 +44,14 @@ function createUiContext({ reducedMotion }) {
     Object,
     String,
     Number,
+    devicePixelRatio: 1,
   };
   vm.createContext(context);
   vm.runInContext(uiSource, context);
 
   return {
     context,
+    round: v => vm.runInContext('round', context)(v),
     getRotorCount: () => vm.runInContext('rotors.size', context),
     stepFrame: ms => {
       now += ms;
@@ -109,4 +111,63 @@ test('turn purges detached rotors and animates connected rotors when motion is a
 
   assert.equal(ui.getRotorCount(), 1);
   assert.match(connected.spin.style.transform, /^rotate\(/);
+});
+
+test('h sets attributes and filters falsy children', () => {
+  const ui = createUiContext({ reducedMotion: true });
+  const el = ui.context.h('div', { class: 'box', 'data-flag': true, 'data-zero': 0, hidden: false },
+    'hello', null, undefined, false, ['nested', 0]);
+
+  assert.equal(el.getAttribute('class'), 'box');
+  assert.equal(el.getAttribute('data-flag'), '');
+  assert.equal(el.getAttribute('data-zero'), '0');
+  assert.equal(el.getAttribute('hidden'), null);
+  assert.deepEqual(el.children, ['hello', 'nested', 0]);
+});
+
+test('round formats numbers and shows a dash for nullish values', () => {
+  const ui = createUiContext({ reducedMotion: true });
+  assert.equal(ui.round(null), '–');
+  assert.equal(ui.round(undefined), '–');
+  assert.equal(ui.round(0), '0');
+  assert.equal(ui.round(42.6), '43');
+});
+
+test('rotor.set hides the duty arc only when pct is 0', () => {
+  const ui = createUiContext({ reducedMotion: true });
+  const r = ui.context.rotor();
+  const duty = r.el.children[1].children[1];
+
+  r.set(0, 0);
+  assert.equal(duty.style.opacity, 0);
+
+  r.set(1200, 50);
+  assert.equal(duty.style.opacity, 1);
+});
+
+test('tintRotors uses fallback color at peak 8 and boosts color above 8', () => {
+  const ui = createUiContext({ reducedMotion: true });
+  const r = ui.context.rotor();
+  r.el.isConnected = true;
+
+  ui.context.tintRotors('080000');
+  assert.equal(r.el.style.getPropertyValue('--lamp'), '#7C88A8');
+
+  ui.context.tintRotors('090000');
+  assert.equal(r.el.style.getPropertyValue('--lamp'), 'rgb(120 0 0)');
+});
+
+test('paintLeds resizes canvas when either width or height differs', () => {
+  const ui = createUiContext({ reducedMotion: true });
+  const ctx = { clearRect() {}, fillRect() {}, fillStyle: '' };
+  const canvas = { width: 100, height: 0, clientWidth: 100, getContext: () => ctx };
+
+  ui.context.paintLeds(canvas, 'ff0000');
+  assert.equal(canvas.width, 100);
+  assert.equal(canvas.height, 12);
+
+  canvas.clientWidth = 200;
+  ui.context.paintLeds(canvas, 'ff0000');
+  assert.equal(canvas.width, 200);
+  assert.equal(canvas.height, 12);
 });

@@ -39,6 +39,8 @@ function openSystemPage() {
   return {
     sent,
     receive: state => receive({ t: 'config', config, autostartError: null, demo: false, pawnio: true, ...state }),
+    receiveTick: tick => receive({ t: 'tick', ...tick }),
+    main: byId.main,
     toggle: () => find(byId.main),
   };
 }
@@ -61,3 +63,14 @@ for (const enabled of [true, false]) {
     assert.equal(last.on, !enabled);
   });
 }
+
+test('system page renders components without crashing when ram is absent', () => {
+  const page = openSystemPage();
+  page.receive({ autostart: false, autostartLoading: false });
+  page.receiveTick({ cpu: { name: 'Test CPU', temp: 40, load: 10, power: 20, clock: 3000 }, gpu: null, board: 'Test Board', ram: null, temps: [], fans: [] });
+
+  const text = JSON.stringify(page.main.children);
+  assert.match(text, /Test CPU/);
+  assert.match(text, /Test Board/);
+  assert.doesNotMatch(text, /Mémoire/);
+});
