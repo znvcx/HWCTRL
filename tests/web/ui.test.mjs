@@ -115,13 +115,13 @@ test('turn purges detached rotors and animates connected rotors when motion is a
 
 test('h sets attributes and filters falsy children', () => {
   const ui = createUiContext({ reducedMotion: true });
-  const el = ui.context.h('div', { class: 'box', 'data-flag': true, 'data-zero': 0, hidden: false },
+  const el = ui.context.h('div', { class: 'box', 'data-flag': true, 'data-zero': 0, hidden: false, title: null, lang: undefined },
     'hello', null, undefined, false, ['nested', 0]);
 
   assert.equal(el.getAttribute('class'), 'box');
   assert.equal(el.getAttribute('data-flag'), '');
   assert.equal(el.getAttribute('data-zero'), '0');
-  assert.equal(el.getAttribute('hidden'), null);
+  for (const absent of ['hidden', 'title', 'lang']) assert.equal(el.getAttribute(absent), null);
   assert.deepEqual(el.children, ['hello', 'nested', 0]);
 });
 
