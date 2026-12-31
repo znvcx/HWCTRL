@@ -574,6 +574,54 @@ public sealed class IssueRegressionTests
         }
     }
 
+    [Fact]
+    public void MainForm_close_stays_responsive_while_autostart_is_being_written()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-autostart-close");
+        try
+        {
+            var config = new AppConfig { CloseToTray = false };
+            using var release = new ManualResetEventSlim(false);
+            var responsive = false;
+            var written = false;
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    using var hardware = new HardwareLoop(new DemoSource(), config);
+                    using var backend = new DemoBackend();
+                    using var rivals = new Rivals(config, demo: true);
+                    using var light = new LightEngine(backend, config, () => hardware.Last);
+                    using var telemetry = new Telemetry(dir.FullName, "http://127.0.0.1:9/");
+                    using var wake = new AutoResetEvent(false);
+                    // Hors démonstration pour que la bascule soit prise en compte ; l'écriture est simulée.
+                    using var form = new MainForm(new ConfigStore(dir.FullName), config, hardware, backend, light, rivals, telemetry,
+                        Options.Parse(["--tray"]), wake, _ => { release.Wait(TimeSpan.FromSeconds(3)); written = true; return true; });
+
+                    form.Bridge.Handle("""{"t":"autostart","on":true}""");
+                    form.BeginInvoke(form.Close);
+                    form.BeginInvoke(() => { responsive = !written; release.Set(); });
+                    Application.Run(form);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            Assert.True(thread.Join(TimeSpan.FromSeconds(15)));
+            if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
+
+            Assert.True(responsive);
+            Assert.True(written); // la fermeture a bien attendu la fin de l'écriture
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);

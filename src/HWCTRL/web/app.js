@@ -3,7 +3,7 @@ const PAGES = { overview: 'Vue d’ensemble', fans: 'Ventilation', light: 'Lumi�
 let PROFILES = [], PROFILE_HINTS = {}, SOURCES = [], EFFECTS = {};
 const TYPES = { Motherboard: 'Carte mère', Dram: 'Mémoire', Gpu: 'Carte graphique', Cooler: 'Refroidissement', Ledstrip: 'Bande LED', Keyboard: 'Clavier', Mouse: 'Souris', Mousemat: 'Tapis', Headset: 'Casque' };
 
-const S = { config: null, autostart: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0, error: null }, telemetry: null };
+const S = { config: null, autostart: false, autostartLoading: false, autostartError: null, demo: false, pawnio: true, tick: null, devices: [], state: 'starting', leds: {}, page: 'overview', fan: null, target: '', history: [], rivals: { list: [], busy: false, suspended: 0, error: null }, telemetry: null };
 let live = [], onLeds = null, dragging = false, stale = false;
 const main = document.getElementById('main');
 const hasFocus = () => !!main.querySelector('input:focus, select:focus');
@@ -331,7 +331,7 @@ function system() {
         S.rivals.error && h('p', { class: 'note' }, S.rivals.error),
         S.rivals.suspended > 0 && h('button', { class: 'btn', 'data-key': 'rivals-on', disabled: S.rivals.busy, onclick: () => send({ t: 'rivals', on: true }) }, 'Les réactiver')),
       h('section', { class: 'stack' }, h('h2', {}, 'Programme'),
-        toggle('Démarrer avec Windows', S.demo ? 'Désactivé en mode démonstration.' : 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on }), S.demo),
+        toggle('Démarrer avec Windows', S.demo ? 'Désactivé en mode démonstration.' : 'S’ouvre discrètement dans la zone de notification.', S.autostart, on => send({ t: 'autostart', on }), S.demo || S.autostartLoading),
         S.autostartError && h('p', { class: 'note' }, S.autostartError),
         toggle('Continuer en arrière-plan à la fermeture', 'Sinon, fermer la fenêtre rend les ventilateurs au BIOS.', S.config.closeToTray, on => send({ t: 'closeToTray', on }))),
       participation()),
@@ -413,8 +413,8 @@ function receive(m) {
   } else if (m.t === 'config') {
     // Une modification locale est encore en route : sa confirmation suivra.
     if (queue.size) return;
-    const same = S.config && JSON.stringify([S.config, S.autostart, S.autostartError, S.demo, S.pawnio]) === JSON.stringify([m.config, m.autostart, m.autostartError ?? null, !!m.demo, m.pawnio]);
-    Object.assign(S, { config: m.config, autostart: m.autostart, autostartError: m.autostartError ?? null, demo: !!m.demo, pawnio: m.pawnio });
+    const same = S.config && JSON.stringify([S.config, S.autostart, S.autostartLoading, S.autostartError, S.demo, S.pawnio]) === JSON.stringify([m.config, m.autostart, !!m.autostartLoading, m.autostartError ?? null, !!m.demo, m.pawnio]);
+    Object.assign(S, { config: m.config, autostart: m.autostart, autostartLoading: !!m.autostartLoading, autostartError: m.autostartError ?? null, demo: !!m.demo, pawnio: m.pawnio });
     if (!same && !main.querySelector('input[type=range]:active, input[type=color]:focus')) render();
   } else if (m.t === 'telemetry') { S.telemetry = m; render(); }
   else if (m.t === 'rivals') { S.rivals = m; if (!hasFocus()) render(); else stale = true; }

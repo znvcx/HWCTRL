@@ -26,10 +26,11 @@ sealed partial class MainForm : Form
 
     internal Bridge Bridge => _bridge;
 
-    public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, Options options, WaitHandle wake)
+    public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, Options options, WaitHandle wake,
+        Func<bool, bool>? setAutostart = null)
     {
         (_config, _hardware, _backend, _options) = (config, hardware, backend, options);
-        _bridge = new Bridge(store, config, hardware, backend, light, rivals, telemetry, options.Demo);
+        _bridge = new Bridge(store, config, hardware, backend, light, rivals, telemetry, options.Demo, setAutostart: setAutostart);
         _startHidden = options.Tray;
 
         Text = "HWCTRL";
@@ -224,6 +225,19 @@ sealed partial class MainForm : Form
             return;
         }
         base.OnFormClosing(e);
+        // Une bascule du démarrage automatique demandée juste avant de quitter doit aboutir, sans figer l'interface.
+        if (!e.Cancel && e.CloseReason == CloseReason.UserClosing && !_bridge.AutostartWrite.IsCompleted)
+        {
+            e.Cancel = true;
+            _quit = true;
+            _ = CloseAfterAutostartAsync();
+        }
+    }
+
+    async Task CloseAfterAutostartAsync()
+    {
+        await _bridge.AutostartWrite;
+        if (!IsDisposed) Close();
     }
 
     protected override void Dispose(bool disposing)

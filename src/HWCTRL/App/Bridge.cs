@@ -7,8 +7,11 @@ using HwCtrl.Lighting;
 namespace HwCtrl.App;
 
 /// <summary>Traduit les actions de l'interface en changements de configuration, et l'état en messages JSON.</summary>
-sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, bool demo = false) : IDisposable
+sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, bool demo = false,
+    Func<SystemIntegration.AutostartState>? autostartStatus = null, Func<bool, bool>? setAutostart = null) : IDisposable
 {
+    readonly Func<SystemIntegration.AutostartState> _readAutostart = autostartStatus ?? (() => SystemIntegration.AutostartStatus);
+    readonly Func<bool, bool> _writeAutostart = setAutostart ?? SystemIntegration.SetAutostart;
     static readonly JsonSerializerOptions Json = ConfigStore.Json;
     readonly object _saveGate = new();
     readonly System.Threading.Timer _save = new(_ =>
@@ -16,8 +19,12 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
         try { store.Save(config); } catch (Exception e) { Log.Write("Enregistrement impossible", e); }
     });
     bool _disposed;
+    readonly object _autostartGate = new();
     bool? _autostart;
     string? _autostartError;
+    bool _autostartReading;
+    int _autostartVersion;
+    Task _autostartWrite = Task.CompletedTask;
     readonly bool _pawnIoInstalled = demo || SystemIntegration.PawnIoInstalled;
 
     public string Page { get; private set; } = "overview";
@@ -52,10 +59,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
             case "closeToTray": lock (config.Sync) config.CloseToTray = m["on"]!.GetValue<bool>(); break;
             case "autostart":
                 if (demo) return;
-                var want = m["on"]!.GetValue<bool>();
-                if (SystemIntegration.SetAutostart(want)) { _autostart = want; _autostartError = null; }
-                else { _autostart = null; _autostartError = $"Impossible de {(want ? "créer" : "supprimer")} la tâche de démarrage automatique."; }
-                ConfigChanged?.Invoke();
+                ChangeAutostart(m["on"]!.GetValue<bool>());
                 return;
             default: return;
         }
@@ -159,20 +163,87 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
         return node.Deserialize<T>(Json)!;
     }
 
+    /// <summary>Modifications du démarrage automatique encore en cours : la fermeture les attend.</summary>
+    public Task AutostartWrite { get { lock (_autostartGate) return _autostartWrite; } }
+
+    // schtasks.exe peut mettre 8 s à répondre : lecture et modification se font hors du thread de l'interface.
+    void ChangeAutostart(bool want)
+    {
+        lock (_autostartGate)
+        {
+            var version = ++_autostartVersion;
+            _autostart = want; _autostartError = null;
+            // À la suite de la précédente : les bascules rapides s'appliquent dans l'ordre.
+            _autostartWrite = _autostartWrite.ContinueWith(_ => WriteAutostart(want, version), TaskScheduler.Default);
+        }
+        ConfigChanged?.Invoke();
+    }
+
+    void WriteAutostart(bool want, int version)
+    {
+        var done = false;
+        try { done = _writeAutostart(want); }
+        catch (Exception e) { Log.Write("Modification du démarrage automatique impossible", e); }
+        var state = done ? (want ? SystemIntegration.AutostartState.Enabled : SystemIntegration.AutostartState.Disabled) : QueryAutostart();
+        lock (_autostartGate)
+        {
+            if (version != _autostartVersion) return; // une bascule plus récente attend son tour
+            if (!done) { _autostart = null; _autostartError = $"Impossible de {(want ? "créer" : "supprimer")} la tâche de démarrage automatique."; }
+            ApplyAutostart(state);
+        }
+        ConfigChanged?.Invoke();
+    }
+
+    void ReadAutostart(int version)
+    {
+        var state = QueryAutostart();
+        bool changed;
+        lock (_autostartGate)
+        {
+            _autostartReading = false;
+            if (version != _autostartVersion) return;
+            var before = (_autostart, _autostartError);
+            ApplyAutostart(state);
+            // Sans changement, ne rien signaler : ConfigMessage relancerait la lecture en boucle.
+            changed = before != (_autostart, _autostartError);
+        }
+        if (changed) ConfigChanged?.Invoke();
+    }
+
+    SystemIntegration.AutostartState QueryAutostart()
+    {
+        try { return _readAutostart(); }
+        catch (Exception e) { Log.Write("Vérification du démarrage automatique impossible", e); return SystemIntegration.AutostartState.Unknown; }
+    }
+
+    void ApplyAutostart(SystemIntegration.AutostartState state)
+    {
+        if (state == SystemIntegration.AutostartState.Enabled) { _autostart = true; _autostartError = null; }
+        else if (state == SystemIntegration.AutostartState.Disabled) { _autostart = false; _autostartError = null; }
+        else _autostartError = "Impossible de vérifier la tâche de démarrage automatique. Vérifiez le Planificateur de tâches Windows.";
+    }
+
     public string ConfigMessage()
     {
-        if (_autostart is null)
+        bool autostart, autostartLoading;
+        string? autostartError;
+        lock (_autostartGate)
         {
-            if (demo) _autostart = false;
-            else
+            if (_autostart is null)
             {
-                var state = SystemIntegration.AutostartStatus;
-                if (state == SystemIntegration.AutostartState.Enabled) { _autostart = true; _autostartError = null; }
-                else if (state == SystemIntegration.AutostartState.Disabled) { _autostart = false; _autostartError = null; }
-                else _autostartError = "Impossible de vérifier la tâche de démarrage automatique. Vérifiez le Planificateur de tâches Windows.";
+                if (demo) _autostart = false;
+                else if (!_autostartReading && _autostartWrite.IsCompleted)
+                {
+                    _autostartReading = true;
+                    var version = _autostartVersion;
+                    Task.Run(() => ReadAutostart(version));
+                }
             }
+            (autostart, autostartError) = (_autostart ?? false, _autostartError);
+            // Pas encore de réponse : l'interrupteur ne doit pas passer pour « désactivé ».
+            autostartLoading = _autostart is null && _autostartError is null;
         }
-        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart = _autostart ?? false, autostartError = _autostartError, demo, pawnio = _pawnIoInstalled }, Json);
+        lock (config.Sync) return JsonSerializer.Serialize(new { t = "config", config, autostart, autostartLoading, autostartError, demo, pawnio = _pawnIoInstalled }, Json);
     }
 
     public string DevicesMessage() => JsonSerializer.Serialize(new { t = "devices", state = backend.State, devices = backend.Devices }, Json);

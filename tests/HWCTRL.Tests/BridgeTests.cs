@@ -337,6 +337,74 @@ public class BridgeTests
         Assert.False(string.IsNullOrEmpty(telemetry.GetProperty("version").GetString()));
     }
 
+    [Fact]
+    public async Task Slow_autostart_query_does_not_block_the_config_message()
+    {
+        using var release = new ManualResetEventSlim();
+        using var rig = new Rig(() => { release.Wait(TimeSpan.FromSeconds(5)); return SystemIntegration.AutostartState.Enabled; });
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Bridge.ConfigChanged += () => changed.TrySetResult();
+
+        var pending = Read(await Task.Run(rig.Bridge.ConfigMessage).WaitAsync(TimeSpan.FromSeconds(2)), "config");
+        Assert.False(pending.GetProperty("autostart").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, pending.GetProperty("autostartError").ValueKind);
+        Assert.True(pending.GetProperty("autostartLoading").GetBoolean());
+
+        release.Set();
+        await changed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var answered = Read(rig.Bridge.ConfigMessage(), "config");
+        Assert.True(answered.GetProperty("autostart").GetBoolean());
+        Assert.False(answered.GetProperty("autostartLoading").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Slow_autostart_change_does_not_block_the_command(bool succeeds, bool expected)
+    {
+        using var release = new ManualResetEventSlim();
+        using var rig = new Rig(() => SystemIntegration.AutostartState.Disabled,
+            _ => { release.Wait(TimeSpan.FromSeconds(5)); return succeeds; });
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changes = 0;
+        // Première notification : valeur demandée ; seconde : résultat réel.
+        rig.Bridge.ConfigChanged += () => { if (Interlocked.Increment(ref changes) == 2) done.TrySetResult(); };
+
+        await Task.Run(() => rig.Bridge.Handle("""{"t":"autostart","on":true}""")).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(Read(rig.Bridge.ConfigMessage(), "config").GetProperty("autostart").GetBoolean());
+
+        release.Set();
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var message = Read(rig.Bridge.ConfigMessage(), "config");
+        Assert.Equal(expected, message.GetProperty("autostart").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, message.GetProperty("autostartError").ValueKind);
+    }
+
+    [Fact]
+    public async Task Unknown_autostart_state_is_retried_without_a_notification_loop()
+    {
+        var state = SystemIntegration.AutostartState.Unknown;
+        using var rig = new Rig(() => state);
+        var changes = 0;
+        var notified = new SemaphoreSlim(0);
+        // Comme MainForm : chaque notification reconstruit le message.
+        rig.Bridge.ConfigChanged += () => { Interlocked.Increment(ref changes); rig.Bridge.ConfigMessage(); notified.Release(); };
+
+        rig.Bridge.ConfigMessage();
+        Assert.True(await notified.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(await notified.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        Assert.Equal(1, changes);
+        Assert.Equal(JsonValueKind.String, Read(rig.Bridge.ConfigMessage(), "config").GetProperty("autostartError").ValueKind);
+        await Task.Delay(100);
+
+        state = SystemIntegration.AutostartState.Enabled;
+        rig.Bridge.ConfigMessage();
+        Assert.True(await notified.WaitAsync(TimeSpan.FromSeconds(3)));
+        var message = Read(rig.Bridge.ConfigMessage(), "config");
+        Assert.True(message.GetProperty("autostart").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, message.GetProperty("autostartError").ValueKind);
+    }
+
     static JsonElement Read(string json, string type)
     {
         using var document = JsonDocument.Parse(json);
@@ -355,13 +423,13 @@ public class BridgeTests
         readonly HardwareLoop _hardware;
         readonly LightEngine _light;
 
-        public Rig()
+        public Rig(Func<SystemIntegration.AutostartState>? status = null, Func<bool, bool>? setAutostart = null)
         {
             _hardware = new HardwareLoop(new DemoSource(), Config);
             _light = new LightEngine(Backend, Config, () => _hardware.Last);
             Rivals = new Rivals(Config, demo: true);
             Telemetry = new Telemetry(_directory.FullName, "http://127.0.0.1:9/"); // personne n'écoute : rien ne sort
-            Bridge = new Bridge(new ConfigStore(_directory.FullName), Config, _hardware, Backend, _light, Rivals, Telemetry, demo: true);
+            Bridge = new Bridge(new ConfigStore(_directory.FullName), Config, _hardware, Backend, _light, Rivals, Telemetry, demo: status is null, status, setAutostart);
         }
 
         public void Dispose()
