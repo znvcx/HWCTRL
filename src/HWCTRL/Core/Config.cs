@@ -135,14 +135,16 @@ public sealed class ConfigStore(string directory)
     }
 
     readonly object _saveLock = new();
+    internal Action? BeforeSaveWrite { get; set; }
 
     public void Save(AppConfig config)
     {
-        string text;
-        lock (config.Sync) text = JsonSerializer.Serialize(config, Pretty);
         var tmp = FilePath + ".tmp";
         lock (_saveLock)
         {
+            string text;
+            lock (config.Sync) text = JsonSerializer.Serialize(config, Pretty);
+            BeforeSaveWrite?.Invoke();
             File.WriteAllText(tmp, text);
             File.Move(tmp, FilePath, true);
         }

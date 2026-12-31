@@ -194,6 +194,17 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     /// <summary>À appeler quand la configuration a été modifiée ailleurs que par l'interface.</summary>
     public void Persist() => ScheduleSave(0);
 
+    /// <summary>Enregistre immédiatement la configuration sur disque, par exemple avant une fermeture de session.</summary>
+    public void SaveNow()
+    {
+        lock (_saveGate)
+        {
+            if (_disposed) return;
+            _save.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        try { store.Save(config); } catch (Exception e) { Log.Write("Enregistrement impossible", e); }
+    }
+
     public string TickMessage(Snapshot s) => JsonSerializer.Serialize(new
     {
         t = "tick", s.Board, s.Cpu, s.Gpu, s.Ram, s.Temps, hardware.Fans.Critical, hardware.Error,

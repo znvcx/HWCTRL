@@ -24,6 +24,8 @@ sealed partial class MainForm : Form
     string? _sentLeds;
     bool _quit, _ready, _startHidden;
 
+    internal Bridge Bridge => _bridge;
+
     public MainForm(ConfigStore store, AppConfig config, HardwareLoop hardware, ILightBackend backend, LightEngine light, Rivals rivals, Telemetry telemetry, Options options, WaitHandle wake)
     {
         (_config, _hardware, _backend, _options) = (config, hardware, backend, options);
@@ -176,10 +178,11 @@ sealed partial class MainForm : Form
         else if (e.Mode == PowerModes.Resume) { _hardware.Resume(); _backend.Rescan(); }
     }
 
-    void OnSessionEnding(object? _, SessionEndingEventArgs e)
+    internal void OnSessionEnding(object? _, SessionEndingEventArgs e)
     {
         // Windows peut tuer le processus avant que Close soit traité : les ventilateurs sont rendus tout de suite.
         _hardware.Dispose();
+        _bridge.SaveNow();
         _quit = true; Post(Close);
     }
 

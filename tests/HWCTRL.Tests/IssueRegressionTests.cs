@@ -1,9 +1,12 @@
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using HwCtrl.App;
 using HwCtrl.Core;
 using HwCtrl.Hardware;
+using HwCtrl.Lighting;
+using Microsoft.Win32;
 using Xunit;
 
 public sealed class IssueRegressionTests
@@ -443,6 +446,132 @@ public sealed class IssueRegressionTests
             Assert.DoesNotContain("Commande refusée", logText);
         }
         finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void MainForm_OnSessionEnding_saves_pending_config_immediately()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-session");
+        try
+        {
+            var store = new ConfigStore(dir.FullName);
+            var config = new AppConfig();
+            store.Save(config);
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    using var hardware = new HardwareLoop(new DemoSource(), config);
+                    using var backend = new DemoBackend();
+                    using var rivals = new Rivals(config, demo: true);
+                    using var light = new LightEngine(backend, config, () => hardware.Last);
+                    using var telemetry = new Telemetry(dir.FullName, "http://127.0.0.1:9/");
+                    using var wake = new AutoResetEvent(false);
+                    var options = Options.Parse(["--demo", "--tray"]);
+                    using var form = new MainForm(store, config, hardware, backend, light, rivals, telemetry, options, wake);
+
+                    form.Bridge.Handle("""{"t":"profile","name":"silent"}""");
+                    form.OnSessionEnding(null, new SessionEndingEventArgs(SessionEndReasons.SystemShutdown));
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
+
+            var reloaded = new ConfigStore(dir.FullName).Load();
+            Assert.Equal("silent", reloaded.Profile);
+        }
+        finally
+        {
+            for (var attempt = 0; ; attempt++)
+                try { dir.Delete(recursive: true); break; }
+                catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
+        }
+    }
+
+    [Fact]
+    public void MainForm_OnSessionEnding_does_not_get_overwritten_by_inflight_save()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-session-race");
+        try
+        {
+            var store = new ConfigStore(dir.FullName);
+            var config = new AppConfig();
+            store.Save(config);
+
+            using var serialized = new ManualResetEventSlim(false);
+            using var releaseWrite = new ManualResetEventSlim(false);
+            var pausedFirst = 0;
+            store.BeforeSaveWrite = () =>
+            {
+                if (Interlocked.Exchange(ref pausedFirst, 1) == 0)
+                {
+                    serialized.Set();
+                    releaseWrite.Wait();
+                }
+            };
+
+            Exception? error = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    using var hardware = new HardwareLoop(new DemoSource(), config);
+                    using var backend = new DemoBackend();
+                    using var rivals = new Rivals(config, demo: true);
+                    using var light = new LightEngine(backend, config, () => hardware.Last);
+                    using var telemetry = new Telemetry(dir.FullName, "http://127.0.0.1:9/");
+                    using var wake = new AutoResetEvent(false);
+                    var options = Options.Parse(["--demo", "--tray"]);
+                    using var form = new MainForm(store, config, hardware, backend, light, rivals, telemetry, options, wake);
+
+                    var inflightSave = new Thread(() => store.Save(config));
+                    inflightSave.Start();
+                    Assert.True(serialized.Wait(TimeSpan.FromSeconds(5)));
+
+                    form.Bridge.Handle("""{"t":"profile","name":"silent"}""");
+
+                    using var endingStarted = new ManualResetEventSlim(false);
+                    var endingThread = new Thread(() =>
+                    {
+                        endingStarted.Set();
+                        form.OnSessionEnding(null, new SessionEndingEventArgs(SessionEndReasons.SystemShutdown));
+                    });
+                    endingThread.Start();
+                    Assert.True(endingStarted.Wait(TimeSpan.FromSeconds(5)));
+                    endingThread.Join(200);
+
+                    releaseWrite.Set();
+                    endingThread.Join();
+                    inflightSave.Join();
+                }
+                catch (Exception ex)
+                {
+                    releaseWrite.Set();
+                    error = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
+
+            var reloaded = new ConfigStore(dir.FullName).Load();
+            Assert.Equal("silent", reloaded.Profile);
+        }
+        finally
+        {
+            for (var attempt = 0; ; attempt++)
+                try { dir.Delete(recursive: true); break; }
+                catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
+        }
     }
 
     sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
