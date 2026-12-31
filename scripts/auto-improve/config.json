@@ -21,6 +21,10 @@
       "kind": "js-lint"
     },
     {
+      "label": "tests Node (tests/web)",
+      "command": "node --test \"tests/web/*.test.*js\""
+    },
+    {
       "label": "tests .NET",
       "command": "if exist \"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" (\"%LOCALAPPDATA%\\Microsoft\\dotnet\\dotnet.exe\" test tests\\HWCTRL.Tests --filter \"Category!=Integration\" --nologo) else (dotnet test tests\\HWCTRL.Tests --filter \"Category!=Integration\" --nologo)"
     },
@@ -30,6 +34,7 @@
     }
   ],
   "allowedBash": [
+    "node --test:*",
     "git diff:*",
     "git status:*",
     "git log:*",
