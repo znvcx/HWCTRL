@@ -30,7 +30,10 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
     Thread? _thread, _senderThread;
     Process? _process;
     OpenRgbClient? _client;
+    Action<int>? _setCustomMode;
+    Action<int, Color[]>? _updateLeds;
     int _connectionId, _inventoryId;
+    DeviceEpoch? _takenOverEpoch;
     long _confirmedSends;
     volatile bool _restart, _reload;
     int _disposed;
@@ -167,6 +170,7 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
             _inventoryId++;
             _byKey.Clear();
             var epoch = new DeviceEpoch(_connectionId, _inventoryId);
+            var drive = ShouldDrive();
             var seen = new Dictionary<string, int>();
             foreach (var d in _client!.GetAllControllerData())
             {
@@ -180,9 +184,10 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
                 _epochs.AddOrUpdate(device, epoch);
                 _byKey[key] = device;
                 list.Add(device);
-                if (live && ShouldDrive()) _client.SetCustomMode(d.Index);
+                if (live && drive) _client.SetCustomMode(d.Index);
                 if (live) foreach (var z in device.Zones.Where(z => z.Resizable)) ApplySize(device, z);
             }
+            _takenOverEpoch = drive ? epoch : null;
         }
         Set(State, list);
     }
@@ -223,9 +228,53 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
 
     public void TakeOver()
     {
+        lock (_gate) EnsureTakeOverLocked();
+    }
+
+    void EnsureTakeOverLocked()
+    {
+        if (_client is null && _setCustomMode is null) return;
+        var epoch = new DeviceEpoch(_connectionId, _inventoryId);
+        if (_takenOverEpoch == epoch) return;
+        _takenOverEpoch = epoch;
+        try
+        {
+            foreach (var d in _byKey.Values) if (d.Live) SetCustomMode(d.Index);
+        }
+        catch (Exception e) { Log.Write("Passage en mode direct", e); }
+    }
+
+    void SetCustomMode(int index) { if (_setCustomMode is not null) _setCustomMode(index); else _client!.SetCustomMode(index); }
+    void UpdateLeds(int index, Color[] colors) { if (_updateLeds is not null) _updateLeds(index, colors); else _client!.UpdateLeds(index, colors); }
+
+    internal void SeedDevicesForTest(IEnumerable<LightDevice> devices, Action<int> setCustomMode, Action<int, Color[]> updateLeds)
+    {
         lock (_gate)
-            try { foreach (var d in Devices.Where(d => d.Live)) _client?.SetCustomMode(d.Index); }
-            catch (Exception e) { Log.Write("Passage en mode direct", e); }
+        {
+            _setCustomMode = setCustomMode;
+            _updateLeds = updateLeds;
+            _connectionId++;
+            _inventoryId++;
+            _byKey.Clear();
+            var epoch = new DeviceEpoch(_connectionId, _inventoryId);
+            var list = new List<LightDevice>();
+            foreach (var d in devices)
+            {
+                _epochs.AddOrUpdate(d, epoch);
+                _byKey[d.Key] = d;
+                list.Add(d);
+            }
+            _takenOverEpoch = null;
+            Set(BackendState.Ready, list);
+        }
+        lock (_procGate)
+        {
+            if (_senderThread is null)
+            {
+                _senderThread = new Thread(SendLoop) { IsBackground = true, Name = "Lumière (envoi)" };
+                _senderThread.Start();
+            }
+        }
     }
 
     public void Hold(LightDevice d)
@@ -269,12 +318,13 @@ public sealed class OpenRgbBackend(string enginePath, string configDirectory, Ap
                 {
                     lock (_gate)
                     {
-                        if (_client is null) continue;
+                        if (_client is null && _updateLeds is null) continue;
                         if (item.Epoch is not { } ep || ep.Connection != _connectionId || ep.Inventory != _inventoryId) continue;
-                        if (item.Hold) _client.SetCustomMode(item.Device.Index);
+                        if (ShouldDrive()) EnsureTakeOverLocked();
+                        if (item.Hold) SetCustomMode(item.Device.Index);
                         if (item.Colors is { } colors)
                         {
-                            _client.UpdateLeds(item.Device.Index, colors);
+                            UpdateLeds(item.Device.Index, colors);
                             Interlocked.Increment(ref _confirmedSends);
                         }
                     }

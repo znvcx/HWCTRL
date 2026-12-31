@@ -638,4 +638,131 @@ public sealed class IssueRegressionTests
         public void Release(string fanId) => OnRelease?.Invoke(fanId);
         public void Dispose() { }
     }
+
+    sealed class BlockingTakeOverBackend : ILightBackend
+    {
+        public readonly ManualResetEventSlim TakeOverStarted = new(false);
+        public readonly ManualResetEventSlim ReleaseTakeOver = new(false);
+        public int TakeOverCalls;
+
+        public BackendState State => BackendState.Ready;
+        public IReadOnlyList<LightDevice> Devices { get; } =
+        [
+            new(0, "Dram|RAM", "RAM", "Dram", true, [new(0, "1", 2, 2, 2)]),
+        ];
+        public event Action? Changed { add { } remove { } }
+        public void Start() { }
+        public void Rescan() { }
+        public void Push(LightDevice device, ReadOnlySpan<Rgb> leds) { }
+        public void Resize(LightDevice device, LightZone zone, int leds) { }
+        public void Hold(LightDevice device) { }
+        public void TakeOver()
+        {
+            Interlocked.Increment(ref TakeOverCalls);
+            TakeOverStarted.Set();
+            ReleaseTakeOver.Wait();
+        }
+        public void Dispose()
+        {
+            ReleaseTakeOver.Set();
+            TakeOverStarted.Dispose();
+            ReleaseTakeOver.Dispose();
+        }
+    }
+
+    [Fact]
+    public void Bridge_first_light_touch_does_not_block_ui_when_takeover_waits()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-touch");
+        try
+        {
+            var config = new AppConfig();
+            using var hardware = new HardwareLoop(new DemoSource(), config);
+            using var backend = new BlockingTakeOverBackend();
+            using var light = new LightEngine(backend, config, () => hardware.Last);
+            using var rivals = new Rivals(config, demo: true);
+            using var telemetry = new Telemetry(dir.FullName, "http://127.0.0.1:9/");
+            using var bridge = new Bridge(new ConfigStore(dir.FullName), config, hardware, backend, light, rivals, telemetry, demo: true);
+
+            try
+            {
+                using var done = new ManualResetEventSlim(false);
+                var uiThread = new Thread(() => { bridge.ToggleLight(); done.Set(); }) { IsBackground = true };
+                uiThread.Start();
+                Assert.True(done.Wait(TimeSpan.FromSeconds(1)), "ToggleLight() ne doit pas bloquer en attendant TakeOver().");
+                Assert.True(config.Light.Touched);
+                Assert.True(config.Light.On);
+                Assert.True(backend.TakeOverStarted.Wait(TimeSpan.FromSeconds(2)));
+                Assert.Equal(1, Volatile.Read(ref backend.TakeOverCalls));
+            }
+            finally
+            {
+                backend.ReleaseTakeOver.Set();
+            }
+        }
+        finally
+        {
+            for (var attempt = 0; ; attempt++)
+                try { dir.Delete(recursive: true); break; }
+                catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
+        }
+    }
+
+    [Fact]
+    public void OpenRgbBackend_partial_takeover_failure_does_not_retry_on_every_frame()
+    {
+        var dir = Directory.CreateTempSubdirectory("hwctrl-takeover-partial");
+        try
+        {
+            var config = new AppConfig();
+            using var backend = new OpenRgbBackend(Path.Combine(dir.FullName, "missing.exe"), dir.FullName, config);
+            var devA = new LightDevice(0, "Motherboard|A", "A", "Motherboard", true, [new(0, "1", 2, 2, 2)]);
+            var devB = new LightDevice(1, "Dram|B", "B", "Dram", true, [new(0, "1", 2, 2, 2)]);
+
+            var customModeCallsA = 0;
+            var customModeCallsB = 0;
+            var updateLedsA = 0;
+            using var frameSent = new SemaphoreSlim(0);
+
+            backend.SeedDevicesForTest(
+                [devA, devB],
+                index =>
+                {
+                    if (index == 0) Interlocked.Increment(ref customModeCallsA);
+                    else if (index == 1)
+                    {
+                        Interlocked.Increment(ref customModeCallsB);
+                        throw new IOException("Échec simulé SetCustomMode sur B");
+                    }
+                },
+                (index, _) =>
+                {
+                    if (index == 0)
+                    {
+                        Interlocked.Increment(ref updateLedsA);
+                        frameSent.Release();
+                    }
+                });
+
+            lock (config.Sync) config.Light.Touched = true;
+            backend.TakeOver();
+
+            Rgb[] colors = [new(255, 0, 0), new(0, 255, 0)];
+            for (var i = 0; i < 3; i++)
+            {
+                backend.Push(devA, colors);
+                Assert.True(frameSent.Wait(TimeSpan.FromSeconds(2)), $"La trame {i + 1} de A doit être envoyée.");
+            }
+
+            Assert.Equal(3, Volatile.Read(ref updateLedsA));
+            Assert.Equal(1, Volatile.Read(ref customModeCallsA));
+            Assert.Equal(1, Volatile.Read(ref customModeCallsB));
+        }
+        finally
+        {
+            for (var attempt = 0; ; attempt++)
+                try { dir.Delete(recursive: true); break; }
+                catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
+        }
+    }
 }

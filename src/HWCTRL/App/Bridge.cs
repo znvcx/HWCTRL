@@ -143,7 +143,7 @@ sealed class Bridge(ConfigStore store, AppConfig config, HardwareLoop hardware, 
     {
         bool first;
         lock (config.Sync) { first = !config.Light.Touched; config.Light.Touched = true; }
-        if (first) backend.TakeOver();
+        if (first) Task.Run(() => backend.TakeOver());
     }
 
     void ResizeZone(string key, int zone, int leds)
