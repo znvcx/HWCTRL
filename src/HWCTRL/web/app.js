@@ -257,7 +257,7 @@ function rivalsNote() {
 
 function light() {
   const l = S.config.light, driven = S.devices.filter(d => d.live);
-  const head = h('div', { class: 'row between' }, h('h1', {}, 'Lumière'), toggle('Allumée', null, l.on, on => { l.on = on; send({ t: 'light', patch: { on } }); render(); }));
+  const head = h('div', { class: 'row between' }, h('h1', {}, 'Lumière'), toggle('Allumée', null, l.on, on => { flushQueue('fx'); l.on = on; send({ t: 'light', patch: { on } }); render(); }));
   if (S.state === 'missing') return [head, h('p', { class: 'note' }, 'Le moteur RGB est absent du dossier du programme (engine\\OpenRGB). Récupérez l’archive complète de HWCTRL.')];
   if (S.state === 'failed') return [head, rivalsNote(), h('div', { class: 'note row between' }, 'Le moteur RGB s’est arrêté plusieurs fois de suite.', h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Relancer'))];
   if (!driven.length) return [head, rivalsNote(), S.state === 'starting' ? h('p', { class: 'muted' }, 'Recherche des appareils lumineux…') : h('div', { class: 'row' }, h('p', { class: 'muted' }, 'Aucun appareil RGB compatible détecté.'), h('button', { class: 'btn', 'data-key': 'rescan', onclick: () => send({ t: 'rescan' }) }, 'Chercher à nouveau'))];
