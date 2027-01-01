@@ -63,7 +63,7 @@ Au premier lancement, HWCTRL demande s'il peut vous compter parmi ses utilisateu
     dotnet test tests\HWCTRL.Tests       # ou %LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe si le SDK n'est pas dans le PATH
     node --test "tests/web/*.test.*js"   # tests de l'interface (Node 22 ou plus)
     HWCTRL.exe --demo                    # machine simulée, sans droits administrateur
-    HWCTRL.exe --check rapport.txt       # teste les commandes sur le matériel réel (HWCTRL fermé, droits administrateur)
+    HWCTRL.exe --check rapport.txt       # teste les commandes sur le matériel réel (quitter HWCTRL depuis la zone de notification, droits administrateur)
 
 | Dossier | Contenu |
 |---|---|
