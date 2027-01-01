@@ -12,6 +12,7 @@
 //   … --pipeline                                     active le pipeline complet (cadrage + enquête + plan) pour une issue lourde
 //   … --no-pipeline                                  force la correction directe sans cadrage ni plan (comportement par défaut)
 //   node scripts/auto-improve/run.mjs --import-constats  publie constats.md en issues GitHub
+//   node scripts/auto-improve/run.mjs --publier-constats  publie les défauts connus qui n’ont pas encore d’issue
 //   node scripts/auto-improve/run.mjs --retry <id> retente un correctif refusé (.auto-improve/patches)
 //   node scripts/auto-improve/run.mjs --cure <phase> phase de la Cure : audit, suivant, filet ou bilan
 //   … --review <moteur> [--review-model <m>]       contre-expertise du diff avant le commit
@@ -26,7 +27,7 @@
 // taille limitée, lint + tests verts sinon retour arrière. Seule la correction directe autorise un push sur main.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,9 +65,13 @@ const CLAUDE_TIMEOUT_MS = 45 * 60 * 1000;
 // Après ce silence (minutes, 0 : jamais), il est arrêté et son travail est vérifié comme d'habitude.
 const IDLE_MINUTES = Number(process.env.AIM_ATTENTE_MIN ?? CONFIG.attenteTachesMin ?? 5);
 const IDLE_MS = IDLE_MINUTES > 0 ? IDLE_MINUTES * 60_000 : 0;
+// Une IA qui attend deux fois plus longtemps que la suite entière n'attend plus rien d'utile.
+const idleLimit = () => (suiteTime() ? Math.min(IDLE_MS, Math.max(2 * 60_000, 2 * suiteTime())) : IDLE_MS);
 const IDLE_RE = /root agent idle; waiting for \d+ background task/;
 // Délai d'une vérification (lint ou commande) : config.json › checkTimeoutMs, ou « timeoutMs » sur la vérification.
 const CHECK_TIMEOUT_MS = CONFIG.checkTimeoutMs ?? 10 * 60 * 1000;
+// Quelques fichiers de test lancés seuls : au-delà, ils sont bloqués.
+const OWN_TESTS_TIMEOUT_MS = Math.min(CHECK_TIMEOUT_MS, 2 * 60 * 1000);
 const CHECK_MAX_OUTPUT = 64 * 1024 * 1024;
 const MAX_CHANGED_LINES = CONFIG.maxChangedLines ?? (process.env.AIM_MAX_CHANGED_LINES !== undefined ? Number(process.env.AIM_MAX_CHANGED_LINES) : 1200);
 const MAX_FILES = CONFIG.maxFiles ?? (process.env.AIM_MAX_FILES !== undefined ? Number(process.env.AIM_MAX_FILES) : 40);
@@ -77,6 +82,19 @@ const MAX_RETRIES = process.env.AIM_MAX_RETRIES !== undefined && Number.isFinite
   ? Math.max(0, Math.min(4, Math.round(Number(process.env.AIM_MAX_RETRIES))))
   : (CONFIG.maxRetries ?? 1);
 const STRICT_REVIEW = process.env.AIM_STRICT_REVIEW === '1' || CONFIG.strictReview === true;
+// Le relecteur peut accepter une correction réussie en notant un problème secondaire, traité ensuite.
+// Issues créées pour les défauts d'une Cure, et détail des failles gardé hors des dépôts publics.
+const CURE_ISSUES = (process.env.AIM_CURE_ISSUES ?? (CONFIG.cureIssues === false ? '0' : '1')) !== '0';
+const DISCREET_SECURITY = (process.env.AIM_SECURITE_DISCRETE ?? (CONFIG.securiteDiscrete === false ? '0' : '1')) !== '0';
+const RESERVES = process.env.AIM_RESERVES !== undefined ? process.env.AIM_RESERVES !== '0' : CONFIG.reserves !== false;
+// Un test qui échoue puis réussit sans que rien ait changé n'accuse pas la correction.
+const UNSTABLE_TESTS = (process.env.AIM_TESTS_INSTABLES ?? (CONFIG.testsInstables === false ? '0' : '1')) !== '0';
+// Secondes de tests après lesquelles la relecture commence sans attendre leur fin (0 : toujours après).
+const REVIEW_DURING_TESTS_MS = Math.max(0, Number(process.env.AIM_RELECTURE_PENDANT_TESTS ?? CONFIG.relecturePendantTests ?? 20) || 0) * 1000;
+// Premier refus du relecteur reçu au dernier essai : l'auteur peut encore y répondre une fois.
+const ANSWER_REVIEW = (process.env.AIM_ESSAI_APRES_RELECTURE ?? (CONFIG.essaiApresRelecture === false ? '0' : '1')) !== '0';
+// Une petite remarque du relecteur est corrigée juste après le commit, au lieu de coûter une passe entière plus tard.
+const RETOUCH = (process.env.AIM_RETOUCHE ?? (CONFIG.retouche === false ? '0' : '1')) !== '0';
 const DIRECT_ISSUE_PROMPT = process.env.AIM_DIRECT_ISSUE_PROMPT || '';
 const stepCancellation = new AbortController();
 let stepCanBeCancelled = true;
@@ -209,6 +227,7 @@ function recordPassStat(stats, entry) {
   }
   stats.totalPasses = (Number(stats.totalPasses) || 0) + 1;
   if (String(entry.id || '').startsWith('issue-')) stats.issuePasses = (Number(stats.issuePasses) || 0) + 1;
+  else if (String(entry.id || '').startsWith('cure-')) stats.curePasses = (Number(stats.curePasses) || 0) + 1;
   else stats.catalogPasses = (Number(stats.catalogPasses) || 0) + 1;
   const out = String(entry.outcome || '').trim().toLowerCase();
   if (out === 'commit' || out === 'déployé') stats.commits = (Number(stats.commits) || 0) + 1;
@@ -242,14 +261,15 @@ function printList(state) {
 function knownFindings() {
   try {
     const r = gh(['issue', 'list', '--state', 'all', '--label', ISSUE_SOURCE, '--limit', '60', '--json', 'title']);
-    return r.status === 0 ? JSON.parse(r.stdout).map((i) => i.title.slice(0, 80)) : [];
+    return r.status === 0 ? JSON.parse(r.stdout).map((i) => (privateIssue(i.title)?.titre ?? i.title).slice(0, 80)) : [];
   } catch {
     return [];
   }
 }
 
 function buildPrompt(task, known = [], memory = '') {
-  const closed = task.issue || task.closed;
+  // Explorer une zone sans tests révèle de vrais bugs : contrairement aux autres tâches ciblées, celle-ci peut les consigner.
+  const closed = (task.issue || task.closed) && !task.zone;
   const wantsProof = PROOF !== 'off' && !task.noProof && task.scope !== 'report' && projectHasTests();
   const profile = loadProfile();
   const stack = (!CONFIG.stack || CONFIG.stack === 'à préciser') && profile ? profile.type : CONFIG.stack;
@@ -260,7 +280,7 @@ function buildPrompt(task, known = [], memory = '') {
   const precision = profile?.taches[task.id]?.precision;
   const checks = activeChecks();
   const verify = checks.length
-    ? `Vérifie avec : ${checks.map((c) => c.label).join(', puis ')}. Si une vérification échoue à cause de ton changement, corrige-le ou annule-le.${PROVIDER === 'agy' && ISOLATION ? ' Dans ton bac à sable, lance seulement les tests des fichiers concernés, jamais la suite complète : l\'outil la relance ensuite lui-même. Écris le résumé (règle 9) avant ta dernière vérification et ne laisse aucune commande en arrière-plan.' : ''}`
+    ? `Vérifie avec : ${checks.map((c) => c.label).join(', puis ')}. Si une vérification échoue à cause de ton changement, corrige-le ou annule-le.${PROVIDER === 'agy' && ISOLATION ? ' Dans ton bac à sable, lance seulement les tests des fichiers concernés, jamais la suite complète : l\'outil la relance ensuite lui-même. Écris le résumé (règle 9) avant ta dernière vérification et ne laisse aucune commande en arrière-plan.' : ''}${nodeTestProject() ? ` Lance toujours tes tests avec « node --test ${NO_HANG.join(' ')} fichier » : un test bloqué est alors nommé en 30 secondes au lieu de t'arrêter.` : ''}`
     : 'Aucune vérification automatique n\'existe ici : relis attentivement ton diff.';
   const idle = task.scope === 'report' ? [] : idleTests();
   const idleRule = idle.length
@@ -269,7 +289,8 @@ function buildPrompt(task, known = [], memory = '') {
   const scope =
     task.scope === 'report'
       ? `Ce sous-agent est un AUDIT : ne modifie aucun fichier du projet. Consigne uniquement tes constats dans ${PENDING_REL} (règle 10).`
-      : 'Corrige UN problème réel et vérifié (ou quelques corrections minuscules et liées), avec le minimum de changements.';
+      : task.zone ? 'Ici, le travail attendu est d\'écrire des tests, pas de corriger le code.'
+      : 'Corrige UN problème réel et vérifié (ou quelques corrections minuscules et liées), avec le minimum de changements. Avant de finir, cherche les autres endroits qui partagent ce que tu modifies (appelants, verrou, ordre, clé, commande documentée), suis le cas le plus défavorable (action simultanée, doublon, outil absent) et teste-le s\'il est touché.';
   const rule10 = closed
     ? "10. Ce mode corrige un problème déjà connu : n'écris aucun constat dans un fichier. Si tu ne peux pas le corriger en sûreté, explique pourquoi dans le résumé (règle 9)."
     : `10. Les problèmes réels que tu décides de ne pas corriger (trop vastes, risqués, interdits par la règle 3) vont dans ${PENDING_REL} : ajoute à la fin du fichier (sans écraser) un bloc « ## titre court » avec Fichier (chemin:ligne), Problème (deux lignes au plus) et Correction proposée. Chaque bloc deviendra une issue GitHub ; ne crée aucune issue toi-même et n'écris aucun autre fichier de constats.`;
@@ -296,7 +317,7 @@ function buildPrompt(task, known = [], memory = '') {
 Sous-agent du jour : [${task.area}] ${task.title}
 ${task.focus}${precision ? `\nPrécision pour ce projet : ${precision}` : ''}
 
-L'axe indique où chercher, pas une obligation de trouver quelque chose. ${scope}${metaRule}${task.id === 'meta-auto-improve' || closed ? '' : '\nLe dossier scripts/auto-improve/ est l\'outil qui te lance, pas le projet : ne l\'audite pas et n\'y consigne aucun constat.'}
+${task.zone ? '' : 'L\'axe indique où chercher, pas une obligation de trouver quelque chose. '}${scope}${metaRule}${task.id === 'meta-auto-improve' || closed ? '' : '\nLe dossier scripts/auto-improve/ est l\'outil qui te lance, pas le projet : ne l\'audite pas et n\'y consigne aucun constat.'}
 
 Règles :
 1. Chaque constat doit être vérifié dans le code (fichier:ligne). N'invente rien, ne devine pas : si tu n'es pas sûr, ne modifie pas.
@@ -325,7 +346,22 @@ function emitUsage(entries) {
     const cached = e.cacheReadTokens || 0;
     return n + (total >= cached + (e.inputTokens || 0) + (e.outputTokens || 0) ? total - cached : total);
   }, 0);
+  if (TOKENS_SHARED) try { writeJson(TOKENS_SHARED, { frais: freshTokens, fini: false }); } catch { /* le partage est un confort : sa panne ne coûte rien */ }
   process.stdout.write(`\n__AIM_USAGE__ ${JSON.stringify({ entries })}\n`);
+}
+
+/** Plafond atteint ? Un agent qui a fini sous sa part laisse le reste aux autres agents de la vague. */
+function tokensSpent() {
+  if (!TOKEN_CAP || freshTokens < TOKEN_CAP) return false;
+  if (!TOKENS_SHARED) return true;
+  const dir = path.dirname(TOKENS_SHARED);
+  const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')) : [];
+  const others = names.filter((f) => f !== path.basename(TOKENS_SHARED)).reduce((n, f) => {
+    const other = readJson(path.join(dir, f), {});
+    const used = Number(other?.frais) || 0;
+    return n + (other?.fini ? used : Math.max(used, TOKEN_CAP));
+  }, 0);
+  return freshTokens >= TOKEN_CAP * names.length - others;
 }
 
 function extractUsageEntries(evt) {
@@ -404,7 +440,7 @@ function engineEnv() {
   const hidden = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN',
     ...Object.entries(ENGINE_KEYS).flatMap(([name, keys]) => (name === PROVIDER ? [] : keys))];
   for (const key of Object.keys(env)) if (hidden.includes(key.toUpperCase())) delete env[key];
-  return env;
+  return { ...env, ...hangGuard() };
 }
 
 // Gemini : commandes dans le bac à sable du système (ni réseau, ni écriture hors du projet), fichiers limités au projet.
@@ -520,9 +556,10 @@ function runEngine(prompt, logPath, { readOnly = false, appendLog = readOnly, on
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         released = true;
+        incidents.add('moteur-fige');
         say(`⏱ ${PROVIDER_NAMES[PROVIDER]} attend une commande qui ne se termine pas : arrêt, puis vérification de son travail.`);
         killTree(child);
-      }, IDLE_MS);
+      }, idleLimit());
     };
     const writeVisible = (text) => {
       onText?.(text);
@@ -631,6 +668,9 @@ function runEngine(prompt, logPath, { readOnly = false, appendLog = readOnly, on
   });
 }
 
+// Ennuis qui ne font pas échouer la passe : gardés dans l'historique, ils servent au bilan d'AIM (lib/bilan.mjs).
+const incidents = new Set();
+
 // Arrête un processus et tous ses descendants (une commande lancée par un shell en crée souvent).
 function killTree(child) {
   if (!child.pid) return;
@@ -648,13 +688,14 @@ function killTree(child) {
 }
 
 // Lance une vérification sans entrée standard, avec une échéance absolue : au-delà, toute l'arborescence est arrêtée.
-function spawnCheck(cmd, cmdArgs, { shell = false, deadline, cwd = ROOT }) {
+function spawnCheck(cmd, cmdArgs, { shell = false, deadline, cwd = ROOT, env = null }) {
   return new Promise((resolve) => {
     stepCancellation.signal.throwIfAborted();
     const remaining = deadline - Date.now();
     if (remaining <= 0) return resolve({ status: 1, timedOut: true, stdout: '', stderr: '' });
     const child = spawn(cmd, cmdArgs, {
       cwd, shell, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...hangGuard(), ...env },
     });
     trackCancellableChild(child);
     const chunks = { stdout: [], stderr: [] };
@@ -733,7 +774,54 @@ async function runCheck(check, files) {
     }
     return { status: 0 };
   }
-  return withTimeout(await spawnCheck(check.command, [], { shell: true, deadline }));
+  const started = Date.now();
+  const r = await spawnCheck(check.command, [], { shell: true, deadline });
+  if (r.status === 0) checkTimes.set(check.label, Date.now() - started);
+  return withTimeout(r);
+}
+
+/** Fichiers de test cités comme fautifs par la sortie d'une suite (Node, Vitest, Jest, pytest). */
+function failingTests(output) {
+  const found = [...output.matchAll(/^(?:test at (.+?):\d+:\d+|\s*(?:FAIL|FAILED)\s+(\S+?\.(?:[cm]?[jt]sx?|py))(?=[\s:>]|$))/gm)]
+    .map((m) => path.relative(ROOT, path.resolve(ROOT, m[1] ?? m[2])).replaceAll('\\', '/'));
+  return [...new Set(found)].filter((f) => isTest(f) && fs.existsSync(path.join(ROOT, f)));
+}
+
+// Tests instables rencontrés pendant la passe : fichier → extrait de l'échec. Chacun reçoit son issue.
+const unstable = new Map();
+
+/**
+ * Une vérification vient d'échouer : est-ce la correction, ou un test instable ? Les tests fautifs sont relancés seuls
+ * (quelques secondes). S'ils réussissent, la vérification entière est refaite et c'est elle qui décide.
+ * Un test écrit ou modifié par l'auteur n'est jamais excusé : il revient vers lui avec l'explication.
+ */
+async function recheck(check, r, files) {
+  const output = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  if (!UNSTABLE_TESTS || r.timedOut || !check.command) return r;
+  const tests = failingTests(output);
+  if (!tests.length || !targetedCommands(tests)) return r;
+  say(`Échec de ${tests.join(', ')} : nouvel essai de ${tests.length > 1 ? 'ces tests seuls' : 'ce test seul'} …`);
+  if ((await runTests(tests, { timeoutMs: OWN_TESTS_TIMEOUT_MS }))?.status !== 0) return r;
+  const own = tests.filter((f) => files.includes(f));
+  if (own.length) return { ...r, stderr: `${r.stderr ?? ''}\n\n${own.join(', ')} réussit lancé seul, mais échoue avec toute la suite : ce test est instable (délai trop court, fichier partagé, nettoyage trop rapide). Rends-le fiable sans allonger les délais au hasard.\n` };
+  say('Ils réussissent seuls : la vérification est refaite en entier pour trancher.');
+  const again = await runCheck(check, files);
+  if (again.status !== 0) return again;
+  incidents.add('test-instable');
+  for (const f of tests) unstable.set(f, clip(output.slice(Math.max(0, output.indexOf('failing tests:'))), 1500));
+  say(`Test instable, sans rapport avec la correction : ${tests.join(', ')}.`);
+  return again;
+}
+
+/** Lance les vérifications dans l'ordre et s'arrête à la première en échec ; null si toutes réussissent. */
+async function runChecks(checks, files) {
+  for (const check of checks) {
+    say(`Vérification : ${check.label} …`);
+    const r = await recheck(check, await runCheck(check, files), files);
+    stepCancellation.signal.throwIfAborted();
+    if (r.status !== 0) return { label: check.label, output: `${r.stdout ?? ''}${r.stderr ?? ''}`, timedOut: Boolean(r.timedOut) };
+  }
+  return null;
 }
 
 function changedFiles() {
@@ -778,7 +866,7 @@ function writeWorkingDiff(file) {
 }
 
 // Met le travail refusé de côté avant le retour arrière, pour le relire ou le retenter.
-function savePatch(task, reason, output = '') {
+function savePatch(task, reason, output = '', refusals = []) {
   try {
     const diff = workingDiff();
     if (!diff.trim()) return false;
@@ -788,6 +876,7 @@ function savePatch(task, reason, output = '') {
     const meta = {
       id, taskId: task.id, issue: task.issue ?? null, title: task.title, date: new Date().toISOString(),
       reason, output: output.slice(-4000), provider: PROVIDER, model: MODEL,
+      ...(refusals.length ? { refus: refusals.slice(-6) } : {}),
     };
     fs.writeFileSync(path.join(PATCH_DIR, `${id}.json`), `${JSON.stringify(meta, null, 2)}\n`);
     const old = fs.readdirSync(PATCH_DIR).filter((f) => f.endsWith('.json')).sort().slice(0, -MAX_PATCHES);
@@ -815,31 +904,66 @@ function removePatch(id) {
   fs.rmSync(path.join(PATCH_DIR, `${id}.patch`), { force: true });
 }
 
+const MINOR = 'Remarque mineure du relecteur, à corriger en même temps :';
+const refusedBy = (review) => Boolean(review) && !review.startsWith(MINOR);
 const TEST_FIRST = '\n\nSi le refus décrit un scénario, transforme-le d\'abord en test qui échoue, puis corrige.';
+
+/** Le verdict seul, sans le récit ni les commandes qui le précèdent ; vide s'il n'y en a pas. */
+function verdictText(output, max = 2400) {
+  const at = [...String(output ?? '').matchAll(/^\W*VERDICT\s*:/gim)].at(-1)?.index;
+  return at === undefined ? '' : clip(String(output).slice(at), max);
+}
+
+/** Tous les refus du relecteur sur ce travail, du plus ancien au plus récent (un ancien correctif n'a gardé que le dernier). */
+const refusalsOf = (patch) => patch?.refus ?? [verdictText(patch?.output)].filter(Boolean);
+
+/** Refus plus anciens que le dernier motif : sans ce rappel, un point déjà relevé se perd et coûte un essai de plus. */
+function olderRefusals(patch) {
+  const older = refusalsOf(patch).filter((r) => !String(patch.output ?? '').includes(r.slice(0, 200)));
+  return older.length ? `\nRefus plus anciens du relecteur sur ce même travail (chacun doit être corrigé et le rester) :\n${older.map((r) => `- ${clip(r.replace(/^\W*VERDICT\s*:\s*\w+\W*/i, ''), 900)}`).join('\n')}\n` : '';
+}
+
+/** Plusieurs passes refusées sur le même travail : réparer point par point ne suffit plus, l'approche est peut-être mauvaise. */
+const rethink = (patch) => (patch.passes >= 2 && refusalsOf(patch).length
+  ? `\nCe travail a déjà échoué au cours de ${patch.passes} passes. Ne corrige pas seulement le dernier refus. Cherche d'abord si les refus viennent d'un même mécanisme ajouté par ton correctif : si oui, retire-le et remplace-le par une solution nettement plus simple, même s'il faut effacer une partie du travail. Garde ce que le relecteur a confirmé.\n`
+  : '');
+
+/** Remet un correctif refusé dans les fichiers : l'auteur repart de tout son travail, pas d'un extrait du diff. */
+function applyPatch(patch) {
+  const file = path.join(PATCH_DIR, `${patch.id}.patch`);
+  const applied = spawnSync('git', ['apply', '--3way', '--index', '--whitespace=nowarn', file], { cwd: ROOT, encoding: 'utf8', windowsHide: true });
+  // Le dépôt est propre à ce moment : un correctif qui ne s'applique plus ne laisse aucune trace.
+  if (applied.status !== 0) git('reset', '--hard', '-q', 'HEAD');
+  else git('reset', '-q');
+  return applied.status === 0;
+}
 
 // Ajoute à la consigne ce qui a fait échouer la tentative précédente (tailles bornées : agy passe tout en argument).
 function retryContext(patch) {
   if (patch.inPlace) {
     return `\n\nRÉPARATION RAPIDE SUR PLACE : tes modifications précédentes sont DÉJÀ présentes dans les fichiers du dépôt. Ne recommence PAS tout depuis zéro !
 La tentative précédente a été refusée : ${patch.reason}
-${patch.output ? `Sortie de la vérification ou de la relecture (fin) :\n${patch.output.slice(-3500)}\n` : ''}Corrige uniquement la cause précise de ce refus directement dans les fichiers déjà modifiés, mets à jour ${path.relative(ROOT, SUMMARY_FILE).replaceAll('\\', '/')}, puis termine sans élargir le périmètre.
+${patch.output ? `Sortie de la vérification ou de la relecture (fin) :\n${patch.output.slice(-4000)}\n` : ''}${olderRefusals(patch)}${rethink(patch)}Corrige uniquement ${refusalsOf(patch).length ? 'les causes précises de ces refus' : 'la cause précise de ce refus'} directement dans les fichiers déjà modifiés, mets à jour ${path.relative(ROOT, SUMMARY_FILE).replaceAll('\\', '/')}, puis termine sans élargir le périmètre.
 Diff actuellement appliqué dans le dépôt (pour repère immédiat) :
 ${patch.diff.slice(0, 14000)}${TEST_FIRST}`;
   }
   return `\n\nUne tentative précédente a été refusée : ${patch.reason}
-${patch.output ? `Sortie de la vérification ou de la relecture (fin) :\n${patch.output.slice(-3000)}\n` : ''}Diff refusé (il n'est PAS appliqué ; reprends ce qui est juste et corrige la cause du refus) :
+${patch.output ? `Sortie de la vérification ou de la relecture (fin) :\n${patch.output.slice(-4000)}\n` : ''}${olderRefusals(patch)}${rethink(patch)}Diff refusé (il n'est PAS appliqué ; reprends ce qui est juste et corrige la cause du refus) :
 ${patch.diff.slice(0, 14000)}${TEST_FIRST}`;
 }
 
 // Contre-expertise : un autre modèle relit le diff, en lecture seule, avant le commit.
-async function reviewDiff(task, logPath, previous = null, proof = null) {
+/** `testsRunning` : promesse des vérifications en cours, quand la relecture n'attend pas leur fin. */
+async function reviewDiff(task, logPath, previous = null, proof = null, lastTry = false, testsRunning = null) {
   const before = workingDiff();
   // Le diff entier est à sa disposition : dans la consigne s'il y tient, sinon dans un fichier (agy reçoit tout en argument).
   const diffLimit = REVIEWER === 'agy' ? 20_000 : 200_000;
   const diffFile = path.join(DIR, 'relecture.diff');
   if (before.length > diffLimit) fs.writeFileSync(diffFile, before);
   const author = { provider: PROVIDER, model: MODEL };
-  const checksDone = CONFIG.checks?.length
+  const checksDone = testsRunning
+    ? ` Les vérifications automatiques du projet (${CONFIG.checks.map((c) => c.label).join(', ')}) tournent en ce moment et leur résultat est traité à part : ne t'en occupe pas.`
+    : CONFIG.checks?.length
     ? ` Les vérifications automatiques du projet (${CONFIG.checks.map((c) => c.label).join(', ')}) ont DÉJÀ réussi hors bac à sable.`
     : '';
   // agy sans interface refuse toute commande et s'arrête alors sans réponse : pas de verdict.
@@ -853,17 +977,23 @@ async function reviewDiff(task, logPath, previous = null, proof = null) {
       : '';
   const details = clip(task.focus, 3500);
   const retryNote = previous?.reason
-    ? `\nCeci est une NOUVELLE TENTATIVE après un refus précédent : ${previous.reason}${previous.output ? `\nMotif du refus précédent :\n${clip(previous.output, 1200)}` : ''}\nVérifie d'abord si le problème signalé est corrigé. S'il est résolu et qu'aucun bug grave ou faille de sécurité n'a été introduit, réponds « VERDICT: OK » sans ajouter de nouvelles exigences. Un autre problème ne justifie un rejet que si une personne le rencontrerait en usage courant, ou s'il perd des données ou ouvre une faille. Sinon, accepte et signale-le dans l'explication.`
+    ? `\nCeci est une NOUVELLE TENTATIVE après un refus précédent : ${previous.reason}${previous.output ? `\nMotif du refus précédent :\n${verdictText(previous.output) || previous.output.slice(-1200)}` : ''}${olderRefusals(previous)}\nVérifie d'abord si chaque problème signalé est corrigé. S'ils sont résolus et qu'aucun bug grave ou faille de sécurité n'a été introduit, réponds « VERDICT: OK » sans ajouter de nouvelles exigences. Un autre problème ne justifie un rejet que si une personne le rencontrerait en usage courant, ou s'il perd des données ou ouvre une faille. Sinon, accepte et signale-le dans l'explication.`
     : '';
   const policy = STRICT_REVIEW
     ? "Refuse seulement pour un problème réel et vérifié introduit par le diff : bug, régression, faille de sécurité, perte de données, ou changement contraire à l'objectif. Ne refuse pas pour du style, des espaces, un cas préexistant hors périmètre (sauf si l'objectif demande de le corriger), ni une hypothèse purement théorique sans impact concret."
     : "Sois pragmatique et rapide : n'émets « VERDICT: REJET » QUE pour un bug avéré, une régression certaine, une faille de sécurité concrète ou une perte de données introduits par ce diff. N'émets JAMAIS de rejet pour : couverture de tests jugée partielle, cas supplémentaires dans d'autres modules, style, nommage, micro-optimisation, cas préexistant hors des lignes modifiées, situation rare qui demande plusieurs circonstances improbables à la fois (sauf perte de données, faille ou risque pour le matériel : signale-la dans l'explication et accepte), ou erreur liée au bac à sable en lecture seule.";
+  // Zone sensible : la réserve n'existe qu'au dernier essai, pour qu'une gêne mineure ne jette pas une faille corrigée.
+  const reserves = RESERVES && (!task.sensitive || lastTry);
+  const reserveNote = reserves
+    ? `\nTroisième réponse possible, « VERDICT: RESERVE » : l'objectif est atteint et il reste un problème réel mais secondaire (rare, gênant sans gravité). Le changement est accepté et ce problème sera traité à part : écris alors une ligne « PROBLÈME : » suivie de ce seul problème, en une à trois phrases, avec fichier:ligne, sans y mêler ce qui fonctionne. Jamais de réserve pour une perte de données, une faille, un risque matériel, un plantage ou une régression en usage courant : c'est un rejet.${lastTry ? '\nC\'est le dernier essai : un rejet jette tout ce travail et laisse le défaut d\'origine en place. Si le changement corrige ce défaut et que ce qui reste est moins grave que lui, réponds « VERDICT: RESERVE ».' : ''}`
+    : '';
   const prompt = `Tu relis un changement proposé par un autre modèle sur ${CONFIG.name}, avant son commit. Ne modifie aucun fichier.${noShell}${tools}
 Objectif annoncé : ${task.title}${details ? `\nContexte et consignes de la tâche :\n${details}` : ''}${retryNote}
-${policy}
-Ta RÉPONSE FINALE (ton dernier message) commence par une ligne exactement « VERDICT: OK » ou « VERDICT: REJET », puis au plus cinq lignes d'explication. N'écris aucun autre message de verdict avant elle.
+${policy}${reserveNote}
+Ta RÉPONSE FINALE (ton dernier message) commence par une ligne exactement « VERDICT: OK »${reserves ? ', « VERDICT: RESERVE »' : ''} ou « VERDICT: REJET », puis au plus cinq lignes d'explication (par problème, en cas de rejet). N'écris aucun autre message de verdict avant elle.
 Cherche d'abord à casser ce changement : prends le scénario le plus dangereux qu'il touche et suis-le dans le code. Cite-le avec fichier:ligne, même si tu acceptes.
-En cas de rejet, donne le scénario précis (entrée ou suite d'actions, résultat obtenu, résultat attendu) pour que l'auteur puisse en faire un test, puis une correction concrète et minimale du seul problème vérifié.${proof ? `\nPreuve par le test : ${PROOF_TEXT[proof.status]}.` : ''}
+Avant de rejeter, parcours tout le diff et cite en une seule fois TOUS les problèmes qui justifient un rejet, numérotés, quatre au plus : un problème gardé pour la relecture suivante coûte un essai entier. Une correction que tu proposes ne doit pas créer elle-même un nouveau problème.
+En cas de rejet, donne pour chacun le scénario précis (entrée ou suite d'actions, résultat obtenu, résultat attendu) pour que l'auteur puisse en faire un test, puis une correction concrète et minimale des seuls problèmes vérifiés.${proof ? `\nPreuve par le test : ${PROOF_TEXT[proof.status]}.` : ''}
 
 ${before.slice(0, diffLimit)}${before.length > diffLimit ? '\n[suite du diff : lis le fichier .auto-improve/relecture.diff en entier avant de conclure]' : ''}`;
   PROVIDER = REVIEWER;
@@ -875,18 +1005,28 @@ ${before.slice(0, diffLimit)}${before.length > diffLimit ? '\n[suite du diff : l
       answer = '';
       say(`\nContre-expertise par ${PROVIDER_NAMES[PROVIDER]} (${MODEL})${attempt > 1 ? ', nouvel essai' : ''} …`);
       const code = await runClaude(prompt, logPath, { readOnly: true, onText: (t) => { answer += t; } });
-      if (workingDiff() !== before) return { ok: false, reason: 'Le relecteur a modifié des fichiers', output: answer };
+      // Des tests encore en cours peuvent créer des fichiers : on compare une fois qu'ils ont fini.
+      if (testsRunning) await testsRunning;
+      if (workingDiff() !== before) return { ok: false, reason: 'Le relecteur a modifié des fichiers', output: answer, touched: true };
       if (code !== 0 && lastQuota) {
         quotaHit = { provider: PROVIDER, message: lastQuota };
         return { ok: false, quota: true, reason: 'Quota du relecteur épuisé', output: answer };
       }
       // Le verdict qui compte est le dernier : un relecteur bavard (Codex) annonce parfois ses pistes en route.
-      const verdict = [...answer.matchAll(/^\W*VERDICT\s*:\s*(OK|REJET)/gim)].at(-1)?.[1]?.toUpperCase();
+      const verdict = [...answer.matchAll(/^\W*VERDICT\s*:\s*(OK|REJET|R[EÉ]SERVE)/gim)].at(-1)?.[1]?.toUpperCase().replace('É', 'E');
       if (code === 0 && verdict === 'OK') return { ok: true, verdict: 'acceptée' };
+      if (code === 0 && verdict === 'RESERVE') {
+        const after = answer.split(/^\W*VERDICT\s*:\s*R[EÉ]SERVE/gim).at(-1);
+        // Seul le problème devient un défaut à traiter : le reste de la réponse raconte souvent ce qui marche.
+        const text = (after.match(/^\W*PROBL[EÈ]ME\s*:([\s\S]+)/im)?.[1] ?? after).replace(/^\W+/, '').trim();
+        // Une réserve muette ou interdite ici ne vaut ni accord ni refus : la relecture est refaite.
+        if (reserves && text) return { ok: true, verdict: 'acceptée', reserve: clip(text, 900), warning: `Réserve du relecteur : ${clip(text, 500)}` };
+      }
       if (code === 0 && verdict === 'REJET') return { ok: false, verdict: 'refusée', reason: 'Refusé par la contre-expertise', output: answer, diff: before };
     }
     // Relecteur muet deux fois : on ne bloque pas le travail sur sa panne, sauf en zone sensible.
     if (task.sensitive) return { ok: false, reason: 'Contre-expertise sans verdict', output: answer };
+    incidents.add('relecture-sans-verdict');
     say('[avertissement] Contre-expertise indisponible : le changement est validé par les seules vérifications du projet.');
     return { ok: true, warning: `Contre-expertise indisponible (${PROVIDER_NAMES[REVIEWER]}) : validé par les seules vérifications du projet.` };
   } finally {
@@ -961,36 +1101,106 @@ function titleKey(title) {
   return String(title).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
-function publishFindings(task) {
-  const blocks = readPendingFindings();
-  if (blocks.length === 0) return;
-  say(`Constats à publier en issues GitHub : ${blocks.length}.`);
+// ── Issues GitHub : tout défaut détecté en a une, corrigé ou non, pour ne jamais avoir à le chercher deux fois.
+// Dans un dépôt public, le détail d'une faille reste sur ce poste jusqu'à sa correction : l'issue ne donne qu'une référence.
+const PRIVATE_FILE = path.join(DIR, 'issues-privees.json');
+const SECURITY_RE = /s[ée]curit[ée]|faille|vuln[ée]rab|\bxss\b|\bcsrf\b|injection|travers[ée]e de (?:chemin|r[ée]pertoire)|contourn|usurp/i;
 
+let issueSession = null;
+/** Étiquettes, issues existantes et visibilité du dépôt : lues une seule fois par passe. */
+function openIssueSession() {
+  if (issueSession) return issueSession;
   for (const [name, [color, description]] of Object.entries(ISSUE_LABELS)) {
     ghOrThrow(['label', 'create', name, '--color', color, '--description', description, '--force']);
   }
-  // Titres comparés sans casse, accents, ponctuation ni espaces : une légère reformulation ne crée pas de doublon.
-  const known = new Set(
-    JSON.parse(ghOrThrow(['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'title'])).map((i) => titleKey(i.title)),
-  );
+  const existing = JSON.parse(ghOrThrow(['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,title,state,stateReason']));
+  // Dans le doute, le dépôt est traité comme public.
+  let isPublic = true;
+  try { isPublic = JSON.parse(ghOrThrow(['repo', 'view', '--json', 'visibility'])).visibility === 'PUBLIC'; } catch { /* public */ }
+  issueSession = { existing, isPublic };
+  return issueSession;
+}
 
+/** Chemins de cet ordinateur (dossier du projet, dossier personnel) : ils n'ont rien à faire dans une issue. */
+function hidePaths(text) {
+  let out = text;
+  for (const [dir, short] of [[ROOT, '.'], [os.homedir(), '~']]) {
+    const re = dir.split(/[\\/]+/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\\\/]+');
+    out = out.replace(new RegExp(`${re}(?![\\w-])`, 'gi'), short);
+  }
+  return out;
+}
+
+/** Crée l'issue, ou retrouve celle qui porte déjà ce titre (ouverte seulement si `openOnly`). Rend { number, known }, ou { error }. */
+function createIssue({ title, body, origin, security = false, openOnly = false }) {
+  const session = openIssueSession();
+  let shownTitle = title;
+  let shownBody = body;
+  const secret = security && session.isPublic && DISCREET_SECURITY;
+  const ref = createHash('sha256').update(titleKey(title)).digest('hex').slice(0, 8);
+  if (secret) {
+    shownTitle = `Défaut de sécurité à corriger (réf. ${ref})`;
+    shownBody = `Un défaut de sécurité a été détecté. Ce dépôt est public : son détail n'est pas publié avant la correction. Il est gardé sur l'ordinateur qui l'a trouvé, dans ${path.relative(ROOT, PRIVATE_FILE).replaceAll('\\', '/')}, et AIM le retrouve tout seul quand il corrige cette issue.`;
+    writeJson(PRIVATE_FILE, { ...readJson(PRIVATE_FILE, {}), [ref]: { titre: title, detail: body } });
+  }
+  // Titres comparés sans casse, accents, ponctuation ni espaces : une légère reformulation ne crée pas de doublon.
+  const twin = session.existing.find((i) => titleKey(i.title) === titleKey(shownTitle) && (!openOnly || i.state === 'OPEN'));
+  if (twin) {
+    say(`Issue déjà existante : ${shownTitle}`);
+    return { number: twin.number ?? null, known: true };
+  }
+  // Un « @nom » cité dans du code ne doit notifier personne.
+  const quiet = (text) => hidePaths(text).replace(/@(?=[\w-])/g, '@\u200b');
+  fs.writeFileSync(ISSUE_BODY_FILE, `${quiet(shownBody)}\n\n---\nConsigné automatiquement par scripts/auto-improve/run.mjs (${origin}).\n`);
+  const r = gh(['issue', 'create', '--title', quiet(shownTitle), '--body-file', ISSUE_BODY_FILE, '--label', Object.keys(ISSUE_LABELS).join(',')]);
+  fs.rmSync(ISSUE_BODY_FILE, { force: true });
+  if (r.status !== 0) {
+    const error = (r.stderr || r.stdout || '').trim();
+    say(`Échec pour « ${shownTitle} » : ${error}`);
+    return { error };
+  }
+  const number = Number(r.stdout.trim().match(/(\d+)\s*$/)?.[1]) || null;
+  say(`Issue créée : ${r.stdout.trim()}`);
+  session.existing.push({ number, title: shownTitle, state: 'OPEN' });
+  return { number };
+}
+
+/** Vrai titre et détail d'une issue de sécurité gardée discrète ; null pour les autres. */
+function privateIssue(title) {
+  const ref = String(title).match(/\(réf\. ([0-9a-f]{8})\)/)?.[1];
+  return ref ? readJson(PRIVATE_FILE, {})?.[ref] ?? null : null;
+}
+
+const UNSTABLE_TITLE = 'Test instable : ';
+
+/** Ajoute un défaut à la liste des constats à publier en issues. */
+function addPending(title, body) {
+  const before = fs.existsSync(PENDING_FILE) ? fs.readFileSync(PENDING_FILE, 'utf8').trimEnd() : '';
+  // Un titre Markdown dans le texte serait pris pour un autre constat.
+  fs.writeFileSync(PENDING_FILE, `${before}${before ? '\n\n' : ''}## ${clip(title, 140).replace(/\n/g, ' ')}\n\n${body.replace(/^## /gm, '### ')}\n`);
+}
+
+/** Retire de la liste un constat réglé entre-temps. */
+function dropPending(title) {
+  const left = readPendingFindings().filter((b) => titleKey(b.title) !== titleKey(title));
+  if (left.length) fs.writeFileSync(PENDING_FILE, left.map((b) => `## ${b.title}\n\n${b.body}\n`).join('\n'));
+  else fs.rmSync(PENDING_FILE, { force: true });
+}
+
+/** Publie les constats en attente. Rend les numéros d'issue par titre. */
+function publishFindings(task) {
+  const blocks = readPendingFindings();
+  const numbers = new Map();
+  if (blocks.length === 0) return numbers;
+  say(`Constats à publier en issues GitHub : ${blocks.length}.`);
   const failed = [];
   for (const b of blocks) {
-    if (known.has(titleKey(b.title))) {
-      say(`Issue déjà existante : ${b.title}`);
-      continue;
-    }
-    known.add(titleKey(b.title));
-    fs.writeFileSync(ISSUE_BODY_FILE, `${b.body}\n\n---\nConsigné automatiquement par scripts/auto-improve/run.mjs (tâche ${task.id}).\n`);
-    const r = gh(['issue', 'create', '--title', b.title, '--body-file', ISSUE_BODY_FILE, '--label', Object.keys(ISSUE_LABELS).join(',')]);
-    if (r.status === 0) {
-      say(`Issue créée : ${r.stdout.trim()}`);
-    } else {
-      failed.push(b);
-      say(`Échec pour « ${b.title} » : ${(r.stderr || r.stdout || '').trim()}`);
-    }
+    // Un test instable n'est pas une faille, même rencontré en corrigeant une faille.
+    const security = !b.title.startsWith(UNSTABLE_TITLE) && (task.sensitive || task.area === 'sécurité' || SECURITY_RE.test(`${b.title}\n${b.body}`));
+    const done = createIssue({ title: b.title, body: b.body, origin: `tâche ${task.id}`, security });
+    if (done.error !== undefined) failed.push(b);
+    else if (done.number) numbers.set(titleKey(b.title), done.number);
   }
-  fs.rmSync(ISSUE_BODY_FILE, { force: true });
 
   if (failed.length) {
     fs.writeFileSync(PENDING_FILE, failed.map((b) => `## ${b.title}\n\n${b.body}\n`).join('\n'));
@@ -998,6 +1208,40 @@ function publishFindings(task) {
   } else {
     fs.rmSync(PENDING_FILE, { force: true });
   }
+  return numbers;
+}
+
+/**
+ * Accorde les défauts de la Cure et les issues : une issue par défaut non corrigé, une issue fermée règle son défaut,
+ * un défaut écarté après vérification ferme la sienne. Une panne de GitHub ne bloque rien : la prochaine étape réessaie.
+ */
+function syncCureIssues() {
+  const cure = loadCure();
+  const pending = (c) => ['ouvert', 'non résolu'].includes(c.etat);
+  if (!CURE_ISSUES || !cure.constats.some((c) => c.issue || pending(c))) return;
+  try {
+    const { existing } = openIssueSession();
+    for (const c of cure.constats.filter((x) => x.issue)) {
+      const issue = existing.find((i) => i.number === c.issue);
+      if (issue?.state === 'CLOSED' && pending(c)) {
+        const dropped = ['NOT_PLANNED', 'DUPLICATE'].includes(issue.stateReason);
+        Object.assign(c, { etat: dropped ? 'écarté' : 'corrigé', note: `Issue #${c.issue} fermée sur GitHub.` });
+      } else if (issue?.state === 'OPEN' && c.etat === 'écarté') {
+        const r = gh(['issue', 'close', String(c.issue), '--reason', 'not planned', '--comment', `Défaut écarté après vérification. ${c.domaine === 'sécurité' ? '' : c.note ?? ''}`.trim()]);
+        if (r.status === 0) issue.state = 'CLOSED';
+      }
+    }
+    for (const c of sortFindings(cure.constats.filter((x) => pending(x) && !x.issue))) {
+      const body = [`**Gravité** : ${c.gravite}`, `**Domaine** : ${c.domaine}`, c.fichier && `**Fichier** : \`${c.fichier}\``, `**Problème**\n${c.probleme}`,
+        c.scenario && c.scenario !== c.probleme && `**Scénario**\n${c.scenario}`, c.correction && `**Correction proposée**\n${c.correction}`].filter(Boolean).join('\n\n');
+      const done = createIssue({ title: c.titre, body, origin: `Cure, défaut ${c.id}`, security: c.domaine === 'sécurité' || SECURITY_RE.test(c.titre), openOnly: true });
+      if (done.number) c.issue = done.number;
+      writeJson(CURE_FILE, cure);
+    }
+  } catch (err) {
+    say(`[avertissement] Défauts de la Cure non publiés en issues : ${err.message.split('\n')[0]}. Nouvel essai à la prochaine étape d'audit ou de bilan.`);
+  }
+  writeJson(CURE_FILE, cure);
 }
 
 // Issues à corriger : les issues ouvertes portant le label source:auto-improve, les plus anciennes d'abord.
@@ -1071,16 +1315,20 @@ async function pickIssue(number, state) {
     issue = issues.find((i) => i.number === Number(number));
   } else {
     const tried = triedIssues(state.history);
+    // Déjà corrigée par une Cure : l'issue se fermera quand le commit sera poussé.
+    for (const c of loadCure().constats) if (c.issue && c.etat === 'corrigé') tried.add(`issue-${c.issue}`);
     // Les issues jamais tentées passent avant celles déjà en échec : une issue difficile ne bloque pas les autres.
     issue = issues
       .sort((a, b) => ((failures.get(`issue-${a.number}`) ?? 0) - (failures.get(`issue-${b.number}`) ?? 0)) || a.number - b.number)
       .find((i) => !tried.has(`issue-${i.number}`) && !parkedIssue(i));
   }
   if (!issue) return null;
+  const hidden = privateIssue(issue.title);
+  if (hidden) issue = { ...issue, title: hidden.titre, body: `${hidden.detail}\n\nDéfaut de sécurité pas encore public : n'en donne pas le détail dans tes commentaires.` };
   const failureCount = failures.get(`issue-${issue.number}`) ?? 0;
   const lastFailure = failureCount ? [...state.history].reverse().find((h) => h.id === `issue-${issue.number}` && h.outcome === 'échec') : null;
   const labelNames = (issue.labels ?? []).map((l) => l.name).join(' ');
-  const isSensitive = /\b(s[ée]curit[ée]|security|xss|csrf|auth|chiffrement|crypto|secret|paiement|payment|injection)\b/i.test(`${issue.title} ${labelNames}`);
+  const isSensitive = Boolean(hidden) || /\b(s[ée]curit[ée]|security|xss|csrf|auth|chiffrement|crypto|secret|paiement|payment|injection)\b/i.test(`${issue.title} ${labelNames}`);
   return {
     failures: failureCount,
     id: `issue-${issue.number}`,
@@ -1143,7 +1391,34 @@ function splitComments(all = []) {
 const discussion = (comments) => comments.slice(-6).map((c) => `- ${c.author?.login ?? 'quelqu\'un'} : ${clip(c.body, 1500)}`).join('\n');
 
 // Dernier bloc JSON de la réponse : bloc ```json, sinon premier « { » jusqu'au dernier « } ».
+/** Objet JSON complet qui commence à `start` : { value, end }, ou null. */
+function jsonObjectAt(text, start) {
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '\\') i += 1;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === '{') depth += 1;
+    else if (c === '}' && --depth === 0) {
+      try { return { value: JSON.parse(text.slice(start, i + 1)), end: i + 1 }; } catch { return null; }
+    }
+  }
+  return null;
+}
+
 function extractJson(text) {
+  // La réponse est le dernier objet qui ouvre une ligne : les commandes citées avant elle contiennent souvent des accolades.
+  let found = null;
+  let next = 0;
+  for (const m of text.matchAll(/^[ \t]*\{/gm)) {
+    if (m.index < next) continue;
+    const hit = jsonObjectAt(text, m.index + m[0].length - 1);
+    if (hit) [found, next] = [hit.value, hit.end];
+  }
+  if (found) return found;
   const candidates = [...String(text).matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1]).reverse();
   const first = text.indexOf('{');
   const last = text.lastIndexOf('}');
@@ -1661,13 +1936,19 @@ const REST = switchOn('AIM_REPOS', CONFIG.repos);
 const EXTRA_RULE = (process.env.AIM_CONSIGNE ?? '').trim().slice(0, 2000);
 // Dossier où déposer le travail au lieu de le commiter : une passe d'essaim travaille dans un atelier, l'intégration vient après.
 const DELIVERY = process.env.AIM_LIVRAISON || '';
+// Consommation de cet agent, lisible par les autres agents de la même vague.
+const TOKENS_SHARED = process.env.AIM_TOKENS_COMMUN || '';
 // Gemini enfermé dans le bac à sable du système (voir agyIsolation).
 const ISOLATION = (process.env.AIM_ISOLATION ?? (CONFIG.isolation === false ? '0' : '1')) !== '0';
 // Gardien des comportements : off, cure (corrections d'une Cure) ou toujours.
 const GUARD = ['off', 'cure', 'toujours'].find((m) => m === (process.env.AIM_GARDIEN ?? CONFIG.gardien)) ?? 'cure';
 // Tokens au-delà desquels aucune nouvelle tentative n'est lancée (0 : sans limite).
 const TOKEN_CAP = Math.max(0, Number(process.env.AIM_TOKENS_MAX || CONFIG.maxTokensPerRun) || 0);
-const MUTATION_BUDGET_MS = (Number(process.env.AIM_MUTATION_SEC) || CONFIG.mutationSec || 240) * 1000;
+const MUTATION_BUDGET_MS = (Number(process.env.AIM_MUTATION_SEC) || CONFIG.mutationSec || 480) * 1000;
+const MUTATION_MAX = Number(process.env.AIM_MUTATION_MAX) || CONFIG.mutationMax || 60;
+// Carte des zones sans tests, et nombre de bugs cachés qui notent le travail sur une zone.
+const MAP_ON = (process.env.AIM_CARTE ?? (CONFIG.carteTests === false ? '0' : '1')) !== '0';
+const EXAM_MAX = Math.max(3, Number(process.env.AIM_EXAMEN) || CONFIG.examen || 12);
 const BASELINE_FILE = path.join(DIR, 'base.json');
 const LESSONS_FILE = path.join(DIR, 'lecons.json');
 const CURE_FILE = path.join(DIR, 'cure.json');
@@ -1686,8 +1967,13 @@ function readJson(file, fallback = null) {
 
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(value, null, 2)}\n`);
-  fs.renameSync(`${file}.tmp`, file);
+  const tmp = path.join(path.dirname(file), `.${process.pid}.${randomUUID()}.${path.basename(file)}.tmp`);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 let hasTestsMemo = null;
@@ -1696,8 +1982,12 @@ const projectHasTests = () => (hasTestsMemo ??= trackedFiles().some((f) => isTes
 // ── Base saine : les vérifications doivent réussir AVANT la passe, sinon l'IA serait accusée d'une panne déjà là.
 const checksKey = () => createHash('sha256').update(JSON.stringify(CONFIG.checks ?? [])).digest('hex').slice(0, 12);
 
+// Durée de chaque vérification réussie pendant cette passe : ce que dure la suite quand tout va bien.
+const checkTimes = new Map();
+const suiteTime = () => [...checkTimes.values()].reduce((n, ms) => n + ms, 0) || Number(readJson(BASELINE_FILE)?.duree) || 0;
+
 function markBaseline(ok, tries = 0) {
-  writeJson(BASELINE_FILE, { head: git('rev-parse', 'HEAD').trim(), key: checksKey(), ok, essais: tries });
+  writeJson(BASELINE_FILE, { head: git('rev-parse', 'HEAD').trim(), key: checksKey(), ok, essais: tries, duree: suiteTime() });
 }
 
 async function checkBaseline() {
@@ -1736,9 +2026,10 @@ const TEST_TOOLS = {
   js: /\b(?:node|npx|bun|deno|vitest|jest|mocha|ava|playwright|cypress|tsx|ts-node|c8|nyc)\b/i,
   php: /\b(?:php|phpunit|pest|composer)\b/i,
   py: /\b(?:python[\d.]*|py|pytest|tox|nox|uv|poetry|unittest)\b/i,
+  cs: /\bdotnet(?:\.exe)?["']?\s+test\b/i,
   autre: /\b(?:dotnet|cargo|go|mvn|gradlew?|swift|flutter|Invoke-Pester)\b/i,
 };
-const langOf = (f) => (/\.[cm]?[jt]sx?$/i.test(f) ? 'js' : /\.php$/i.test(f) ? 'php' : /\.py$/i.test(f) ? 'py' : null);
+const langOf = (f) => (/\.[cm]?[jt]sx?$/i.test(f) ? 'js' : /\.php$/i.test(f) ? 'php' : /\.py$/i.test(f) ? 'py' : /\.cs$/i.test(f) ? 'cs' : null);
 
 /** Commandes de vérification capables de lancer les tests de ce langage. */
 function commandsFor(lang) {
@@ -1781,13 +2072,29 @@ function targetedCommands(files, cwd = ROOT) {
   return null;
 }
 
+// Un test qui attend pour toujours est coupé et nommé, même s'il laisse un serveur ou une minuterie derrière lui (Node 22 et plus).
+const NO_HANG = ['--test-timeout=30000', '--test-force-exit'];
+const nodeTestProject = () => Number(process.versions.node.split('.')[0]) >= 22 && /^node --test\b/.test(targetedCommands(['x.test.mjs'])?.[0] ?? '');
+
+// Ces deux options ne s'ajoutent pas à « npm test ». Chaque fichier de test reçoit donc aussi un garde-fou, chargé par NODE_OPTIONS :
+// passé le délai, il s'arrête en échec. La suite continue, nomme le fichier, et l'outil peut le relancer seul.
+const STUCK_SEC = Number(process.env.AIM_TEST_BLOQUE_SEC ?? CONFIG.testBloqueSec ?? 120);
+function hangGuard() {
+  if (!(STUCK_SEC > 0) || !nodeTestProject()) return {};
+  // Une suite lente garde le temps qu'il lui faut : deux fois sa durée connue, ou cinq minutes tant qu'on ne l'a pas mesurée.
+  const ms = Math.max(STUCK_SEC * 1000, suiteTime() ? 2 * suiteTime() : 300_000);
+  const code = `import{isMainThread}from'node:worker_threads';if(isMainThread&&process.env.NODE_TEST_CONTEXT)setTimeout(()=>{console.error('Fichier de test bloqué, arrêté après ${Math.round(ms / 1000)} s : '+process.argv[1]);process.exit(1)},${ms}).unref()`;
+  const guard = `--import data:text/javascript,${encodeURIComponent(code).replaceAll("'", '%27')}`;
+  return { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} ${guard}`.trim() };
+}
+
 /** Lance ces tests dans `cwd` ; null si le projet n'a aucune commande de test. */
-async function runTests(files, { cwd = ROOT, timeoutMs = CHECK_TIMEOUT_MS, lang = null } = {}) {
+async function runTests(files, { cwd = ROOT, timeoutMs = CHECK_TIMEOUT_MS, lang = null, env = null } = {}) {
   const commands = targetedCommands(files, cwd) ?? (lang ? commandsFor(lang) : (CONFIG.checks ?? []).filter((c) => c.command).map((c) => c.command));
   if (!commands.length) return null;
   const deadline = Date.now() + timeoutMs;
   for (const command of commands) {
-    const r = await spawnCheck(command, [], { shell: true, deadline, cwd });
+    const r = await spawnCheck(command, [], { shell: true, deadline, cwd, env });
     stepCancellation.signal.throwIfAborted();
     if (r.status !== 0) return r;
   }
@@ -1799,11 +2106,13 @@ async function proveFix(files) {
   const tests = files.filter((f) => isTest(f) && CODE_RE.test(f) && fs.existsSync(path.join(ROOT, f)));
   if (!tests.length) return { status: 'absente', tests };
   say(`Preuve : ${tests.join(', ')} sans la correction …`);
-  const before = await withOldSources(files, () => runTests(tests));
+  // Quelques tests seuls ne durent pas aussi longtemps que toute la suite : un test bloqué est coupé plus tôt.
+  const limit = { timeoutMs: targetedCommands(tests) ? OWN_TESTS_TIMEOUT_MS : CHECK_TIMEOUT_MS };
+  const before = await withOldSources(files, () => runTests(tests, limit));
   if (!before || before.timedOut) return { status: 'indeterminee', tests };
   if (before.status === 0) return { status: 'inutile', tests };
   // Le même lancement, avec la correction : s'il échoue aussi, l'échec précédent ne prouvait rien.
-  const after = await runTests(tests);
+  const after = await runTests(tests, limit);
   return { status: after?.status === 0 ? 'prouvee' : 'indeterminee', tests };
 }
 
@@ -1874,7 +2183,10 @@ async function guardBehavior(task, files, logPath, known = null) {
   stepCancellation.signal.throwIfAborted();
   if (answer.quota) return { status: 'quota' };
   if (answer.modified) return { status: 'modifie' };
-  if (!Array.isArray(answer.data?.ecarts)) return { status: 'indetermine' };
+  if (!Array.isArray(answer.data?.ecarts)) {
+    incidents.add('gardien-illisible');
+    return { status: 'indetermine' };
+  }
   const found = [];
   try {
     for (const e of answer.data.ecarts.slice(0, 2)) {
@@ -1889,6 +2201,13 @@ async function guardBehavior(task, files, logPath, known = null) {
     fs.rmSync(full, { force: true });
   }
   return { status: found.length ? 'ecart' : 'stable', found };
+}
+
+/** Test du gardien posé en entier pour l'auteur : dans la consigne, un long test serait coupé et cacherait l'écart lui-même. */
+function guardTestFile(test, i) {
+  const rel = `.auto-improve/gardien-${i + 1}.txt`;
+  fs.writeFileSync(path.join(ROOT, rel), test);
+  return rel;
 }
 
 const PROOF_TEXT = {
@@ -2070,51 +2389,100 @@ const netCovers = (file) => Boolean(langOf(file) && commandsFor(langOf(file)).le
 /** Phrase du journal et du bilan sur les tests que rien ne lance. */
 const idleText = (idle) => `Tests qu'aucune vérification ne lance : ${idle.slice(0, 5).join(', ')}${idle.length > 5 ? ` et ${idle.length - 5} autre(s)` : ''}. Ajoute leur commande aux vérifications du projet.`;
 
+const LANG_NAMES = { js: 'JavaScript', php: 'PHP', py: 'Python', cs: 'C#' };
+// Un bug glissé dans du code qui pilote le matériel, Windows ou le réseau pourrait agir pour de vrai pendant les tests.
+const RISKY_CS = /\b(?:DllImport|LibraryImport|NativeLibrary|unsafe|Process|Registry|RegistryKey|ServiceController|HttpClient|TcpClient|Socket|LibreHardwareMonitor)\b/;
+const MUTATION_SKIP = (CONFIG.mutationExclure ?? []).map((re) => new RegExp(re));
+const safeToBreak = (file) => {
+  if (MUTATION_SKIP.some((re) => re.test(file))) return false;
+  if (langOf(file) !== 'cs') return true;
+  try { return !RISKY_CS.test(fs.readFileSync(path.join(ROOT, file), 'utf8')); } catch { return false; }
+};
+
+/** Une ligne sur deux de chaque langage est gardée en témoin : ses bugs ne sont jamais montrés à l'IA et servent à noter les tests. */
+function markBlind(queue) {
+  const lines = new Map();
+  return queue.map((m) => {
+    const lang = langOf(m.file);
+    const seen = lines.get(lang) ?? lines.set(lang, new Map()).get(lang);
+    const line = `${m.file}:${m.line}`;
+    if (!seen.has(line)) seen.set(line, seen.size % 2 === 1);
+    return { ...m, temoin: seen.get(line) };
+  });
+}
+
+/** La note : les bugs témoins seuls ; tous les bugs quand il n'y a pas de témoin (très petit projet, Cure d'une version précédente). */
+function netScore(trials) {
+  const blind = trials.filter((m) => m.temoin);
+  const list = blind.length ? blind : trials;
+  if (!list.length) return null;
+  const count = (some) => ({ essayes: some.length, attrapes: some.filter((m) => m.attrape).length });
+  const langs = [...new Set(list.map((m) => LANG_NAMES[langOf(m.file)]))];
+  return {
+    ...count(list), aveugle: blind.length > 0,
+    ...(langs.length > 1 && { parLangage: Object.fromEntries(langs.map((name) => [name, count(list.filter((m) => LANG_NAMES[langOf(m.file)] === name))])) }),
+  };
+}
+
 /** { essayes, attrapes, survivants } ; null quand le projet ne s'y prête pas (la raison est affichée). */
-async function measureNet({ only = null, extraFiles = [], max = 60, budgetMs = MUTATION_BUDGET_MS } = {}) {
+async function measureNet({ only = null, extraFiles = [], max = MUTATION_MAX, budgetMs = MUTATION_BUDGET_MS, cover = false } = {}) {
   const files = trackedFiles();
   const tests = [...new Set([...files.filter((f) => isTest(f) && CODE_RE.test(f)), ...extraFiles])];
-  const sources = files.filter((f) => isCode(f) && /\.([cm]?[jt]sx?|php|py)$/.test(f) && !PROTECTED.some((re) => re.test(f)));
+  const sources = files.filter((f) => isCode(f) && langOf(f) && !PROTECTED.some((re) => re.test(f)) && safeToBreak(f));
   if (!tests.length || !sources.length) return say('Mesure du filet : aucun test, ou langage non pris en charge.') ?? null;
   // Un bug glissé dans un langage que les vérifications ne testent pas passerait toujours : le score serait faux.
   const tested = (f) => netCovers(f);
-  if (!(only ? only.map((m) => m.file) : sources).some(tested)) return say('Mesure du filet impossible : aucune vérification ne lance de tests pour le code mesurable (JavaScript, PHP, Python).') ?? null;
-  let dir;
-  try {
-    dir = openShop();
+  if (!(only ? only.map((m) => m.file) : sources).some(tested)) return say('Mesure du filet impossible : aucune vérification ne lance de tests pour le code mesurable (JavaScript, PHP, Python, C#).') ?? null;
+  const dirs = [];
+  const openCopy = () => {
+    const copy = openShop();
+    dirs.push(copy);
     for (const f of extraFiles) {
-      fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
-      fs.copyFileSync(path.join(ROOT, f), path.join(dir, f));
+      fs.mkdirSync(path.dirname(path.join(copy, f)), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, f), path.join(copy, f));
     }
+    return copy;
+  };
+  try {
+    const dir = openCopy();
     const started = Date.now();
-    const base = await runTests([], { cwd: dir });
+    const { result: base, executed } = cover && MAP_ON ? await runCovered(dir) : { result: await runSteady([], { cwd: dir }) };
     if (!base || base.status !== 0) return say('Mesure du filet impossible : les tests échouent dans une copie propre du projet.') ?? null;
     const suiteMs = Date.now() - started;
+    const couverture = executed ? coverageScore(executed, sources.filter(tested), dir) : null;
     // Les fichiers les plus retouchés d'abord : c'est là qu'une régression est la plus probable.
     const heat = new Map();
     for (const f of git('log', '-n', '200', '--name-only', '--format=').split('\n')) if (f) heat.set(f, (heat.get(f) ?? 0) + 1);
     const picked = sources.filter(tested).sort((a, b) => (heat.get(b) ?? 0) - (heat.get(a) ?? 0)).slice(0, 15);
     const testText = new Map(tests.map((t) => { try { return [t, fs.readFileSync(path.join(dir, t), 'utf8')]; } catch { return [t, '']; } }));
     const near = (f) => {
-      const stem = path.basename(f).replace(/\.[^.]+$/, '');
-      const found = tests.filter((t) => testText.get(t).includes(stem));
-      return found.length && found.length <= 8 ? found : [];
+      // Le nom complet d'abord : « server » est cité partout, « server.mjs » seulement par les tests qui s'en servent.
+      const name = path.basename(f);
+      for (const word of [name, name.replace(/\.[^.]+$/, '')]) {
+        const found = tests.filter((t) => testText.get(t).includes(word));
+        if (found.length) return found.length <= 8 ? found : [];
+      }
+      return [];
     };
     let queue = only?.filter((m) => tested(m.file));
     if (!queue) {
       let seed = Number.parseInt(git('rev-parse', 'HEAD').slice(0, 7), 16);
       const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
-      queue = picked.flatMap((f) => mutationsOf(f, fs.readFileSync(path.join(dir, f), 'utf8'))
-        .map((m) => ({ m, k: rnd() })).sort((a, b) => a.k - b.k).slice(0, 8).map(({ m }, rank) => ({ ...m, rank })))
-        .sort((a, b) => a.rank - b.rank).slice(0, max);
+      // Chaque fichier compte selon son nombre de bugs possibles : un petit fichier bien testé ne cache pas un gros qui ne l'est pas.
+      const found = picked.map((f) => mutationsOf(f, fs.readFileSync(path.join(dir, f), 'utf8')));
+      const total = found.reduce((n, list) => n + list.length, 0);
+      queue = markBlind(found.flatMap((list) => {
+        const quota = Math.max(2, Math.round((max * list.length) / total));
+        return list.map((m) => ({ m, k: rnd() })).sort((a, b) => a.k - b.k).slice(0, quota).map(({ m }, i) => ({ ...m, rank: i / quota }));
+      }).sort((a, b) => a.rank - b.rank).slice(0, max));
     }
     say(`Mesure du filet : ${queue.length} bug(s) à injecter dans une copie, un par un …`);
     const until = Date.now() + budgetMs;
     const survivors = [];
     const trials = [];
-    for (const wanted of queue) {
+    const tryAll = async (list, copy) => { for (const wanted of list) {
       if (Date.now() > until) break;
-      const full = path.join(dir, wanted.file);
+      const full = path.join(copy, wanted.file);
       let source;
       try { source = fs.readFileSync(full, 'utf8'); } catch { continue; }
       // Le code a pu bouger depuis l'audit : le bug est retrouvé par le texte de sa ligne, au plus près de l'ancienne position.
@@ -2124,26 +2492,38 @@ async function measureNet({ only = null, extraFiles = [], max = 60, budgetMs = M
       m.to = wanted.to;
       fs.writeFileSync(full, source.slice(0, m.index) + m.to + source.slice(m.index + m.from.length));
       try {
-        const r = await runTests(near(m.file), { cwd: dir, timeoutMs: Math.max(15_000, suiteMs * 3), lang: langOf(m.file) });
+        const options = { cwd: copy, timeoutMs: Math.max(15_000, suiteMs * 3), lang: langOf(m.file) };
+        // L'échec d'un test déjà instable sans le bug ne prouve pas que le bug est vu.
+        const r = base.instables ? await runSteady(near(m.file), options, base.instables) : await runTests(near(m.file), options);
+        // Un bug refusé par le compilateur n'apprend rien sur les tests.
+        if (r?.status !== 0 && /\berror CS\d{4}\b/.test(`${r?.stdout ?? ''}${r?.stderr ?? ''}`)) continue;
         trials.push({ ...wanted, attrape: r?.status !== 0 });
         if (r?.status === 0) survivors.push(m);
       } finally {
         fs.writeFileSync(full, source);
       }
-    }
+    } };
+    // Chaque langage a sa copie et son temps : une suite lente ne prive pas les autres de leur mesure.
+    const groups = Object.values(Object.groupBy(queue, (m) => langOf(m.file))).map((list, i) => ({ list, copy: i ? openCopy() : dir }));
+    const done = await Promise.allSettled(groups.map(({ list, copy }) => tryAll(list, copy)));
+    const broken = done.find((d) => d.status === 'rejected');
+    if (broken) throw broken.reason;
     const tried = trials.length;
     say(`Filet : ${tried - survivors.length} bug(s) attrapé(s) sur ${tried}.`);
-    return tried ? { essayes: tried, attrapes: tried - survivors.length, survivants: survivors, essais: trials } : null;
+    return tried ? { essayes: tried, attrapes: tried - survivors.length, survivants: survivors, essais: trials, couverture } : null;
   } catch (err) {
     if (stepCancellation.signal.aborted) throw err;
     return say(`Mesure du filet impossible : ${err.message}`) ?? null;
   } finally {
-    if (dir) try { closeShop(dir); } catch (err) { say(`[avertissement] Atelier non retiré : ${err.message}`); }
+    for (const copy of dirs) try { closeShop(copy); } catch (err) { say(`[avertissement] Atelier non retiré : ${err.message}`); }
   }
 }
 
 // ── Cure : audit complet, corrections par gravité, filet renforcé, bilan.
 const SEVERITIES = ['critique', 'haute', 'moyenne', 'basse'];
+// Les défauts moins graves que ce seuil ne sont pas corrigés par la Cure : leur issue les garde pour plus tard.
+const CURE_MIN = oneOf(process.env.AIM_CURE_GRAVITE || CONFIG.cureGraviteMin, SEVERITIES, 'moyenne');
+const inScope = (c) => SEVERITIES.indexOf(c.gravite) <= SEVERITIES.indexOf(CURE_MIN);
 const LENSES = [
   { domaine: 'sécurité', focus: 'Suis chaque entrée externe (route, formulaire, fichier, variable d\'URL, message, commande) jusqu\'à son usage : injection, traversée de chemin, XSS, CSRF, contrôle de droits absent ou contournable, accès aux données d\'un autre utilisateur, secret exposé, requête sortante manipulable, configuration dangereuse par défaut.' },
   { domaine: 'bugs', focus: 'Cherche les erreurs qui donnent un résultat faux ou un plantage : cas limites, valeurs nulles, dates et fuseaux, arrondis, conditions inversées, promesses non attendues, courses entre opérations, états impossibles, erreurs avalées.' },
@@ -2180,16 +2560,24 @@ async function cureAudit(state) {
   const old = loadCure();
   const dismissed = old.constats.filter((c) => c.etat === 'écarté').map((c) => c.titre).slice(-30);
   const stillOpen = old.constats.filter((c) => c.etat === 'ouvert');
+  // Les défauts qui ont déjà leur issue ne sont pas cherchés une seconde fois.
+  syncCureIssues();
+  let tracked = [];
+  try {
+    const inCure = new Set(old.constats.map((c) => c.issue).filter(Boolean));
+    tracked = (CURE_ISSUES ? openIssueSession().existing : []).filter((i) => i.state === 'OPEN' && !inCure.has(i.number)).slice(0, 60)
+      .map((i) => ({ id: `issue-${i.number}`, titre: clip(privateIssue(i.title)?.titre ?? i.title, 140), fichier: `issue #${i.number}` }));
+  } catch { /* sans GitHub, l'audit se passe de cette liste */ }
   const motifs = motifsFor(null, state, 12);
   const author = { provider: PROVIDER, model: MODEL };
   say(`Audit complet : ${LENSES.map((l) => l.domaine).join(', ')} …`);
-  const results = await Promise.all(LENSES.map((lens) => askJson(auditPrompt(lens, dismissed, motifs.filter((m) => m.domaine === lens.domaine), stillOpen), logPath, author)));
+  const results = await Promise.all(LENSES.map((lens) => askJson(auditPrompt(lens, dismissed, motifs.filter((m) => m.domaine === lens.domaine), [...stillOpen, ...tracked]), logPath, author)));
   stepCancellation.signal.throwIfAborted();
   if (quotaHit) return { outcome: 'quota épuisé', detail: 'Audit interrompu par le quota.' };
   if (results.every((r) => !r.data)) return { outcome: 'échec', detail: 'Audit sans réponse exploitable.' };
   // Un défaut écarté reste écarté, un défaut encore ouvert est repris tel quel.
   const constats = old.constats.filter((c) => c.etat === 'écarté' || c.etat === 'ouvert');
-  const known = new Set(constats.map((c) => titleKey(c.titre)));
+  const known = new Set([...constats, ...tracked].map((c) => titleKey(c.titre)));
   let seq = constats.reduce((n, c) => Math.max(n, Number(c.id.slice(1)) || 0), 0);
   const fresh = [];
   const add = (raw, domaine, source) => {
@@ -2205,7 +2593,7 @@ async function cureAudit(state) {
   if (fresh.length) {
     const judge = REVIEWER ? { provider: REVIEWER, model: REVIEW_MODEL } : author;
     say(`\nContre-enquête sur ${fresh.length} constat(s) par ${PROVIDER_NAMES[judge.provider]} …`);
-    const verdict = await askJson(verifyPrompt(fresh, stillOpen), logPath, judge);
+    const verdict = await askJson(verifyPrompt(fresh, [...stillOpen, ...tracked]), logPath, judge);
     stepCancellation.signal.throwIfAborted();
     if (quotaHit) return { outcome: 'quota épuisé', detail: 'Contre-enquête interrompue par le quota.' };
     for (const v of Array.isArray(verdict.data?.avis) ? verdict.data.avis : []) {
@@ -2223,9 +2611,10 @@ async function cureAudit(state) {
   for (const c of readJson(TRIAL_FILE)?.avant?.constats ?? []) add(c, oneOf(c.domaine, ['sécurité', 'bugs', 'performance', 'interface'], 'bugs'), 'épreuve');
   const idle = idleTests();
   if (idle.length) say(`[avertissement] ${idleText(idle)}`);
-  const net = await measureNet();
+  const net = await measureNet({ cover: true });
   const all = [...constats, ...fresh];
-  writeJson(CURE_FILE, { debut: new Date().toISOString(), head: git('rev-parse', 'HEAD').trim(), filet: { avant: net && { essayes: net.essayes, attrapes: net.attrapes }, survivants: net?.survivants ?? [], essais: net?.essais ?? [] }, testsNonLances: idle, constats: all });
+  writeJson(CURE_FILE, { debut: new Date().toISOString(), head: git('rev-parse', 'HEAD').trim(), filet: { avant: net && netScore(net.essais), survivants: net?.essais.filter((m) => !m.attrape && !m.temoin) ?? [], essais: net?.essais ?? [], couvertureAvant: net?.couverture ?? null }, testsNonLances: idle, constats: all });
+  syncCureIssues();
   if (motifs.length) state.motifsVus = [...(state.motifsVus ?? []), ...motifs.map((m) => m.id)].slice(-300);
   const open = all.filter((c) => c.etat === 'ouvert');
   const count = SEVERITIES.map((g) => [g, open.filter((c) => c.gravite === g).length]).filter(([, n]) => n).map(([g, n]) => `${n} ${g}`).join(', ');
@@ -2234,10 +2623,10 @@ async function cureAudit(state) {
 }
 
 const sortFindings = (list) => [...list].sort((a, b) => a.essais - b.essais || SEVERITIES.indexOf(a.gravite) - SEVERITIES.indexOf(b.gravite));
-const nextFinding = () => sortFindings(loadCure().constats.filter((c) => c.etat === 'ouvert'))[0] ?? null;
+const nextFinding = () => sortFindings(loadCure().constats.filter((c) => c.etat === 'ouvert' && inScope(c)))[0] ?? null;
 
 const findingTask = (c) => ({
-  id: `cure-${c.id}`, area: c.domaine, title: c.titre, scope: 'fix', sensitive: c.domaine === 'sécurité', closed: true, finding: c.id,
+  id: `cure-${c.id}`, area: c.domaine, title: c.titre, scope: 'fix', sensitive: c.domaine === 'sécurité', closed: true, finding: c.id, closes: c.issue,
   focus: `Corrige ce défaut précis, relevé par un audit (gravité ${c.gravite}).
 Où : ${c.fichier || 'à localiser'}
 Problème : ${c.probleme}
@@ -2248,8 +2637,12 @@ Commence par un test qui reproduit le scénario et échoue. Corrige ensuite la c
 });
 
 // Tests à écrire pour les bugs injectés qui sont passés. Le résultat est vérifié en les injectant à nouveau.
+const NET_TRIES = 2;
+/** Bugs encore à couvrir : ceux qui ont résisté à plusieurs étapes sont sans doute sans effet observable. */
+const openSurvivors = () => (loadCure().filet?.survivants ?? []).filter((m) => netCovers(m.file) && (m.tentatives ?? 0) < NET_TRIES);
+
 function netTask(survivors) {
-  const picked = survivors.slice(0, 12);
+  const picked = [...survivors].sort((a, b) => (a.tentatives ?? 0) - (b.tentatives ?? 0)).slice(0, 12);
   let caught = [];
   return {
     // Les bugs désormais attrapés ne sont plus à couvrir si la Cure est reprise.
@@ -2261,11 +2654,20 @@ function netTask(survivors) {
       cure.filet.survivants = (cure.filet.survivants ?? []).filter((m) => !done.has(key(m)));
       writeJson(CURE_FILE, cure);
     },
+    // Étape terminée, réussie ou non : ce qui reste de cette liste passe après les autres.
+    tried() {
+      const cure = loadCure();
+      if (!cure.filet?.survivants) return;
+      const key = (m) => `${m.file}\0${m.index}\0${m.from}\0${m.to}`;
+      const seen = new Set(picked.map(key));
+      for (const m of cure.filet.survivants) if (seen.has(key(m))) m.tentatives = (m.tentatives ?? 0) + 1;
+      writeJson(CURE_FILE, cure);
+    },
     id: 'cure-filet', area: 'tests', title: 'Renforcer les tests là où des bugs injectés passent', scope: 'fix', noProof: true, closed: true,
     focus: `Chacune de ces modifications volontaires du code passe inaperçue : aucun test n'échoue.
 ${picked.map((m) => `- ${m.file}:${m.line} « ${m.text} » : remplacer « ${m.from.trim()} » par « ${m.to.trim()} »`).join('\n')}
 
-Écris des tests qui échoueraient avec ces modifications, en vérifiant le comportement attendu (jamais le texte du code). Ne touche QUE des fichiers de test, avec l'outil déjà en place. Laisse de côté une modification sans effet observable.`,
+Écris des tests qui échoueraient avec ces modifications, en vérifiant le comportement attendu (jamais le texte du code). Cette liste n'est qu'un échantillon : couvre tout le comportement des fonctions touchées (cas normaux, limites, valeurs absentes), car d'autres bugs, glissés ailleurs dans ces fichiers et non listés ici, serviront à noter le résultat. Ne touche QUE des fichiers de test, avec l'outil déjà en place. Laisse de côté une modification sans effet observable.`,
     async validate(files) {
       const outside = files.filter((f) => !isTest(f));
       if (outside.length) return { ok: false, reason: 'Le renfort du filet a modifié autre chose que des tests', output: outside.join(', ') };
@@ -2276,6 +2678,301 @@ ${picked.map((m) => `- ${m.file}:${m.line} « ${m.text} » : remplacer « ${m.fr
       return { ok: true, note: `Bugs injectés attrapés en plus : ${again.attrapes} sur ${again.essayes}.` };
     },
   };
+}
+
+// ── Carte des zones sans filet : AIM exécute toute la suite, relève le code que rien ne fait tourner, et choisit lui-même où tester.
+// La liste des bugs n'est jamais montrée : un examen caché, tiré dans la zone, dit si les tests vérifient vraiment quelque chose.
+const ZONE_LINES = 120;
+const ZONE_TRIES = 2;
+const ZONE_SAFE = 0.8;
+const NAME_RE = /(?:\bfunction\b\*?\s*&?\s*|\bdef\s+|\bclass\s+)([\w$]+)|\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\b\s*)?(?:function\b|\(|[\w$]+\s*=>)|^\s*(?:(?:export|default|async|static|get|set|public|private|protected|internal|override|virtual)\s+)*(?:[\w<>[\],?]+\s+)?(?!(?:if|for|while|switch|catch|return|function|with|using|lock|foreach)\b)([\w$#]+)\s*\([^;]*\)\s*(?:\{|$)/;
+
+/** Lignes qui portent du code : ni vides, ni commentaires, ni simples fermetures. */
+const codeLines = (text) => text.split('\n').flatMap((l, i) => (!l.trim() || /^\s*(?:\/\/|\/\*|\*|#(?!\w+\()|import\b|using\s|use\s|[)\]};,]+\s*$)/.test(l) ? [] : [i + 1]));
+
+/** Nom de la fonction qui contient chaque ligne, au mieux : il guide l'IA, rien n'en dépend. */
+function ownersOf(text) {
+  let name = '';
+  return text.split('\n').map((l) => { const m = NAME_RE.exec(l); if (m) name = m[1] ?? m[2] ?? m[3]; return name; });
+}
+
+const toRanges = (lines) => lines.reduce((out, n) => { const last = out.at(-1); if (last && n - last[1] <= 3) last[1] = n; else out.push([n, n]); return out; }, []);
+const rangesText = (ranges) => ranges.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(', ');
+const inRanges = (ranges, n) => ranges.some(([a, b]) => n >= a && n <= b);
+
+/** Node note lui-même ce qu'il exécute, processus fils compris. Un code transformé avant d'être lancé aurait d'autres positions. */
+const canCover = () => {
+  const pkg = readJson(path.join(ROOT, 'package.json'), {});
+  return commandsFor('js').length > 0 && !/\b(?:jest|vitest|tsx|ts-node|babel-node|esbuild)\b/.test(`${Object.values(pkg.scripts ?? {}).join(' ')} ${commandsFor('js').join(' ')}`);
+};
+
+/** Lignes exécutées par fichier, d'après les relevés de Node ; null sans relevé. */
+function readCoverage(reports, dir) {
+  const seen = new Map();
+  const root = fs.realpathSync.native(dir);
+  let count = 0;
+  for (const name of fs.existsSync(reports) ? fs.readdirSync(reports) : []) {
+    const data = readJson(path.join(reports, name));
+    for (const script of data?.result ?? []) {
+      if (!script.url?.startsWith('file:')) continue;
+      let file;
+      try { file = path.relative(root, fileURLToPath(script.url.split(/[?#]/)[0])).replaceAll('\\', '/'); } catch { continue; }
+      if (file.startsWith('..') || path.isAbsolute(file) || /(^|\/)node_modules\//.test(file) || isTest(file)) continue;
+      let text;
+      try { text = fs.readFileSync(path.join(dir, file), 'utf8'); } catch { continue; }
+      count += 1;
+      const run = new Uint8Array(text.length);
+      for (const fn of script.functions) for (const r of fn.ranges) run.fill(r.count > 0 ? 1 : 0, r.startOffset, r.endOffset);
+      const lines = seen.get(file) ?? seen.set(file, new Set()).get(file);
+      let at = 0;
+      text.split('\n').forEach((l, i) => { if (l.trim() && run[at + l.search(/\S/)]) lines.add(i + 1); at += l.length + 1; });
+    }
+  }
+  return count ? seen : null;
+}
+
+/** { lignes, executees } sur le code JavaScript mesurable. */
+function coverageScore(executed, sources, dir) {
+  const score = { lignes: 0, executees: 0 };
+  for (const f of sources.filter((x) => langOf(x) === 'js')) {
+    const ran = executed.get(f);
+    for (const n of codeLines(fs.readFileSync(path.join(dir, f), 'utf8'))) { score.lignes += 1; if (ran?.has(n)) score.executees += 1; }
+  }
+  return score.lignes ? score : null;
+}
+
+/** Lance toute la suite dans `dir` en relevant le code exécuté. */
+/**
+ * Comme `runTests`, mais un test instable n'annule pas la mesure : les fichiers fautifs sont relancés seuls, deux fois au plus.
+ * `suspects` : les seuls fichiers à excuser ainsi, quand un vrai bug vient d'être glissé dans le code.
+ */
+async function runSteady(files, options, suspects = null) {
+  const r = await runTests(files, options);
+  if (!UNSTABLE_TESTS || !r || r.status === 0 || r.timedOut) return r;
+  const output = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  const failed = failingTests(output);
+  if (!failed.length || !targetedCommands(failed, options.cwd) || (suspects && !failed.every((f) => suspects.includes(f)))) return r;
+  for (let i = 0; i < 2; i++) {
+    const alone = await runTests(failed, { ...options, timeoutMs: OWN_TESTS_TIMEOUT_MS });
+    if (alone?.status !== 0) continue;
+    if (!suspects) {
+      for (const f of failed) unstable.set(f, clip(output.slice(Math.max(0, output.indexOf('failing tests:'))), 1500));
+      say(`Test instable : ${failed.join(', ')} échoue avec toute la suite et réussit seul. La mesure continue.`);
+    }
+    return { ...r, status: 0, instables: failed };
+  }
+  return r;
+}
+
+async function runCovered(dir) {
+  const reports = canCover() ? fs.mkdtempSync(path.join(os.tmpdir(), 'aim-releve-')) : null;
+  try {
+    const result = await runSteady([], { cwd: dir, env: reports ? { NODE_V8_COVERAGE: reports } : null });
+    return { result, executed: reports && result?.status === 0 ? readCoverage(reports, dir) : null };
+  } finally {
+    if (reports) try { fs.rmSync(reports, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* dossier temporaire du système */ }
+  }
+}
+
+const netSources = () => trackedFiles().filter((f) => isCode(f) && langOf(f) && !PROTECTED.some((re) => re.test(f)) && safeToBreak(f) && netCovers(f));
+const sourcesPrint = (files) => {
+  const wanted = new Set(files);
+  return createHash('sha256').update(git('ls-files', '-s', '-z').split('\0').filter((l) => wanted.has(l.split('\t')[1])).join('\n')).digest('hex').slice(0, 16);
+};
+
+/** Bugs possibles dans une zone. Les lignes témoins de la note finale n'y servent jamais. */
+function zoneBugs(zone, text, filet) {
+  const blind = new Set((filet.essais ?? []).filter((m) => m.temoin && m.file === zone.file).map((m) => m.text));
+  return mutationsOf(zone.file, text).filter((m) => inRanges(zone.lignes, m.line) && !blind.has(m.text));
+}
+
+/** Découpe le projet en zones, de la plus exposée à la moins exposée. null si la suite ne passe pas dans une copie propre. */
+async function drawMap(filet) {
+  const sources = netSources();
+  if (!sources.length || !trackedFiles().some((f) => isTest(f) && CODE_RE.test(f))) return null;
+  const dir = openShop();
+  try {
+    say('Carte des tests : toute la suite est lancée une fois pour voir quel code elle fait tourner …');
+    const { result, executed } = await runCovered(dir);
+    if (!result || result.status !== 0) return say('Carte impossible : les tests échouent dans une copie propre du projet.') ?? null;
+    const heat = new Map();
+    for (const f of git('log', '-n', '200', '--name-only', '--format=').split('\n')) if (f) heat.set(f, (heat.get(f) ?? 0) + 1);
+    const zones = [];
+    for (const file of sources) {
+      const text = fs.readFileSync(path.join(dir, file), 'utf8');
+      const owners = ownersOf(text);
+      const known = executed && langOf(file) === 'js';
+      const ran = executed?.get(file);
+      const all = codeLines(text);
+      // Sans relevé (PHP, Python, C#…), tout est à vérifier : l'examen dira ce qui est déjà protégé.
+      const groups = known
+        ? [['jamais exécuté', all.filter((n) => !ran?.has(n)), 1], ['exécuté', all.filter((n) => ran?.has(n)), 0.2]]
+        : [['non relevé', all, 0.5]];
+      for (const [motif, lines, weight] of groups) {
+        for (let i = 0; i < lines.length; i += ZONE_LINES) {
+          const part = lines.slice(i, i + ZONE_LINES);
+          const zone = { file, lignes: toRanges(part), taille: part.length, motif };
+          if (zoneBugs(zone, text, filet).length < 3) continue;
+          const missed = (filet.survivants ?? []).filter((m) => m.file === file && inRanges(zone.lignes, m.line)).length;
+          zone.fonctions = [...new Set(part.map((n) => owners[n - 1]).filter(Boolean))].slice(0, 15);
+          zone.score = Math.round((part.length * weight + missed * 8) * (1 + Math.log2(1 + (heat.get(file) ?? 0)) / 2));
+          zones.push(zone);
+        }
+      }
+    }
+    zones.sort((a, b) => b.score - a.score);
+    const couverture = executed && coverageScore(executed, sources, dir);
+    if (couverture) say(`Carte des tests : ${couverture.lignes - couverture.executees} lignes sur ${couverture.lignes} ne sont exécutées par aucun test.`);
+    return { empreinte: sourcesPrint(sources), couverture, zones: zones.slice(0, 60).map((z, i) => ({ id: `z${i + 1}`, ...z, essais: 0 })) };
+  } catch (err) {
+    if (stepCancellation.signal.aborted) throw err;
+    return say(`Carte impossible : ${err.message}`) ?? null;
+  } finally {
+    try { closeShop(dir); } catch (err) { say(`[avertissement] Atelier non retiré : ${err.message}`); }
+  }
+}
+
+const bugKey = (m) => `${m.file}\0${m.index}\0${m.from}\0${m.to}`;
+
+/** Questions de l'examen : des lignes différentes d'abord, jamais celles d'un examen précédent tant qu'il en reste. */
+function drawExam(zone, filet) {
+  const text = fs.readFileSync(path.join(ROOT, zone.file), 'utf8');
+  const all = zoneBugs(zone, text, filet);
+  const fresh = all.filter((m) => !(zone.vus ?? []).includes(bugKey(m)));
+  const order = (m) => createHash('sha256').update(`${zone.id}${zone.essais}${bugKey(m)}`).digest('hex');
+  const ranks = new Map();
+  return (fresh.length >= 3 ? fresh : all).map((m) => ({ m, k: order(m) })).sort((a, b) => (a.k < b.k ? -1 : 1))
+    .map(({ m }) => { const rank = ranks.get(m.line) ?? 0; ranks.set(m.line, rank + 1); return { m, rank }; })
+    .sort((a, b) => a.rank - b.rank).slice(0, EXAM_MAX).map(({ m }) => m);
+}
+
+const zoneTitle = (z) => `Tester ${z.file}${z.fonctions?.length ? ` (${z.fonctions.slice(0, 3).join(', ')}${z.fonctions.length > 3 ? '…' : ''})` : ''}`;
+/** Change une zone dans cure.json, relu à chaque fois : une autre étape a pu l'écrire. */
+function saveZone(id, patch) {
+  const cure = loadCure();
+  const zone = cure.filet?.carte?.zones.find((z) => z.id === id);
+  if (zone) { Object.assign(zone, patch); writeJson(CURE_FILE, cure); }
+}
+
+/** Prochain travail sur les tests : la zone la plus exposée, sinon les bugs déjà connus qui passent encore. null : rien à faire. */
+async function pickNetTask(title = '') {
+  if (MAP_ON) {
+    let cure = loadCure();
+    const filet = cure.filet ?? {};
+    if (filet.carte?.empreinte !== sourcesPrint(netSources())) {
+      const carte = await drawMap(filet);
+      cure = loadCure();
+      // Une zone jugée impossible à tester le reste tant que son code ne change pas de forme.
+      for (const z of carte?.zones ?? []) {
+        const old = filet.carte?.zones.find((o) => o.etat === 'impossible' && o.file === z.file && String(o.fonctions) === String(z.fonctions));
+        if (old) Object.assign(z, { etat: 'impossible', note: old.note });
+      }
+      cure.filet = { ...cure.filet, carte, couvertureAvant: cure.filet?.couvertureAvant ?? carte?.couverture ?? null };
+      writeJson(CURE_FILE, cure);
+    }
+    const open = (z) => !z.etat && z.essais < ZONE_TRIES;
+    const zones = (cure.filet?.carte?.zones ?? []).filter((z) => open(z) || (title && zoneTitle(z) === title && z.etat !== 'protégée'))
+      .sort((a, b) => (zoneTitle(b) === title) - (zoneTitle(a) === title) || a.essais - b.essais || b.score - a.score);
+    const until = Date.now() + MUTATION_BUDGET_MS;
+    for (const zone of zones) {
+      const exam = drawExam(zone, cure.filet);
+      say(`Zone choisie : ${zone.file}, lignes ${rangesText(zone.lignes.slice(0, 8))}${zone.lignes.length > 8 ? '…' : ''}. Examen avant d'écrire les tests :`);
+      const before = await measureNet({ only: exam });
+      if (!before) break;
+      if (before.attrapes / before.essayes < ZONE_SAFE) return zoneTask(zone, exam, before);
+      say('Cette zone est déjà bien protégée : zone suivante.');
+      saveZone(zone.id, { etat: 'protégée', avant: { essayes: before.essayes, attrapes: before.attrapes } });
+      if (Date.now() > until) break;
+    }
+  }
+  let survivors = openSurvivors();
+  if (survivors.length && loadCure().filet?.carte?.zones.some((z) => z.essais)) {
+    // Les tests écrits zone par zone en attrapent sans doute déjà une partie.
+    const again = await measureNet({ only: survivors });
+    if (again) {
+      const caught = new Set(again.essais.filter((m) => m.attrape).map(bugKey));
+      const cure = loadCure();
+      cure.filet.survivants = cure.filet.survivants.filter((m) => !caught.has(bugKey(m)));
+      writeJson(CURE_FILE, cure);
+      survivors = openSurvivors();
+    }
+  }
+  return survivors.length ? netTask(survivors) : null;
+}
+
+const zoneReason = { 'jamais exécuté': 'aucun test n\'exécute ce code', exécuté: 'des tests font tourner ce code, mais des bugs y passent inaperçus', 'non relevé': 'des bugs glissés ici passent inaperçus' };
+
+const NET_DONE = '=== Résultat : rien à faire ===\nCure : plus aucune zone ni aucun bug injecté à couvrir, ou la mesure n\'est pas possible ici.';
+/** Le choix de la zone lance les tests du projet : il attend que les contrôles préalables soient passés. */
+const searchTask = (title = '') => ({
+  id: 'cure-filet', area: 'tests', title: 'Chercher le code que les tests ne protègent pas', scope: 'fix', noProof: true, closed: true, focus: '', pick: () => pickNetTask(title),
+});
+
+/** Écrire les tests d'une zone. L'IA sait où chercher, jamais quels bugs serviront à la noter. */
+function zoneTask(zone, exam, before) {
+  const caughtBefore = new Set(before.essais.filter((m) => m.attrape).map(bugKey));
+  let result = null;
+  let insisted = false;
+  let committed = false;
+  return {
+    id: 'cure-filet', area: 'tests', title: zoneTitle(zone), scope: 'fix', noProof: true, closed: true, zone: true,
+    focus: `AIM a lancé tous les tests du projet et choisi cette zone : ${zoneReason[zone.motif]}.
+Fichier : ${zone.file}
+Lignes : ${rangesText(zone.lignes)}${zone.fonctions?.length ? `\nFonctions : ${zone.fonctions.join(', ')}` : ''}
+
+1. Lis ce code et ceux qui l'appellent. Dresse pour toi la liste de ce qu'il promet : résultats, limites, valeurs absentes ou invalides, erreurs, ordre des actions, effets visibles.
+2. Écris des tests qui vérifient ces promesses une par une, des plus graves à perdre aux moins graves. Passe par les fonctions que le projet expose et vérifie des résultats précis, jamais le texte du code.
+3. Ce que le code attend autour de lui (page, réseau, horloge, fichiers, système) est remplacé par des doublures simples ; reprends celles des tests existants. Un test n'agit jamais pour de vrai sur l'ordinateur, le réseau ou des données réelles.
+
+Examen caché : après ton travail, AIM glissera des bugs dans cette zone, sans te dire lesquels, et comptera ceux que tes tests attrapent. Un test qui exécute le code sans vérifier son résultat n'en attrape aucun.
+Ne touche QUE des fichiers de test, avec l'outil déjà en place. Si un test révèle un vrai bug, n'écris pas un test qui l'approuve et ne corrige pas le code : consigne ce bug (règle 10), il deviendra une issue. Si cette zone ne peut pas être testée sans modifier le code, ne modifie rien et ajoute au résumé une ligne « Zone non testable : raison ».`,
+    async validate(files, { canRetry = false } = {}) {
+      const outside = files.filter((f) => !isTest(f));
+      if (outside.length) return { ok: false, reason: 'Le renfort du filet a modifié autre chose que des tests', output: outside.join(', ') };
+      const after = await measureNet({ only: exam, extraFiles: files });
+      if (!after) return { ok: false, reason: 'Renfort des tests invérifiable', output: 'L\'examen n\'a pas pu être passé : tes tests échouent sans doute dans une copie propre du projet.' };
+      const owners = ownersOf(fs.readFileSync(path.join(ROOT, zone.file), 'utf8'));
+      const weak = [...new Set(after.essais.filter((m) => !m.attrape).map((m) => owners[m.line - 1] || `vers la ligne ${m.line}`))].join(', ');
+      const gain = after.essais.filter((m) => m.attrape && !caughtBefore.has(bugKey(m))).length;
+      const score = `${after.attrapes} bug(s) caché(s) attrapé(s) sur ${after.essayes}, contre ${before.attrapes} sur ${before.essayes} avant`;
+      const hint = `${score}.\nDes bugs passent encore dans : ${weak}. Vérifie plus précisément les résultats de ces fonctions, avec d'autres entrées et aux limites.`;
+      if (!gain) return { ok: false, reason: 'Les nouveaux tests n\'attrapent aucun bug de plus à l\'examen caché', output: hint };
+      // Une seule relance : des tests utiles ne sont pas perdus pour une note moyenne.
+      if (after.attrapes / after.essayes < 0.5 && canRetry && !insisted) {
+        insisted = true;
+        return { ok: false, reason: 'Examen caché insuffisant', output: `${hint}\nGarde les tests déjà écrits et complète-les.` };
+      }
+      result = { essayes: after.essayes, attrapes: after.attrapes };
+      return { ok: true, note: `Examen caché : ${score}.` };
+    },
+    committed() { committed = true; },
+    tried() {
+      const reason = !committed && readSummary().match(/^\W*Zone non testable\s*:\s*(\S.*)$/im)?.[1];
+      const done = committed && result;
+      saveZone(zone.id, {
+        essais: zone.essais + 1, avant: zone.avant ?? { essayes: before.essayes, attrapes: before.attrapes },
+        vus: [...(zone.vus ?? []), ...exam.map(bugKey)],
+        ...(done && { apres: result }),
+        ...(done && result.attrapes / result.essayes >= ZONE_SAFE && { etat: 'protégée' }),
+        ...(reason && { etat: 'impossible', note: clip(reason, 300) }),
+      });
+    },
+  };
+}
+
+/** Problème secondaire laissé par une correction acceptée : il devient un défaut à traiter. Une réserve n'en appelle pas d'autre. */
+function addReserve(id, text) {
+  if (!id) return;
+  const cure = loadCure();
+  const origin = cure.constats.find((x) => x.id === id);
+  if (!origin || origin.source === 'réserve') return;
+  const next = cure.constats.reduce((n, c) => Math.max(n, Number(c.id.slice(1)) || 0), 0) + 1;
+  cure.constats.push({
+    id: `c${next}`, titre: clip(`Suite de « ${origin.titre} »`, 140), domaine: origin.domaine, gravite: 'basse', fichier: text.match(/[\w./\\-]+\.\w+:\d+/)?.[0] ?? origin.fichier,
+    probleme: text, scenario: text, correction: '', etat: 'ouvert', essais: 0, source: 'réserve',
+  });
+  writeJson(CURE_FILE, cure);
+  say(`Réserve du relecteur notée comme défaut à traiter (c${next}).`);
 }
 
 function markFinding(id, outcome, detail, proof) {
@@ -2299,24 +2996,44 @@ function markFinding(id, outcome, detail, proof) {
 }
 
 async function cureReport() {
+  syncCureIssues();
   const cure = loadCure();
   if (!cure.debut) return { outcome: 'rien à faire', detail: 'Aucune cure à résumer.' };
   // Mêmes bugs qu'à l'audit : deux tirages différents ne se comparent pas.
-  const sample = cure.filet?.essais ?? [];
-  const after = await measureNet(sample.length ? { only: sample } : {});
+  // Les témoins d'abord : noter les tests sur les bugs montrés à leur auteur gonflerait le résultat.
+  const trials = cure.filet?.essais ?? [];
+  const blind = trials.filter((m) => m.temoin);
+  const sample = blind.length ? blind : trials;
+  const after = await measureNet({ ...(sample.length && { only: sample }), cover: true });
   if (sample.length && !after && !sample.some((m) => netCovers(m.file))) cure.filet.avant = null;
   if (sample.length && after) {
     // Ceux qui n'ont pas pu être rejoués (code disparu, temps écoulé) sortent aussi de la mesure « avant ».
     const key = (m) => `${m.file}\0${m.index}\0${m.from}\0${m.to}`;
     const replayed = new Set(after.essais.map(key));
     const before = sample.filter((m) => replayed.has(key(m)));
-    cure.filet.avant = { essayes: before.length, attrapes: before.filter((m) => m.attrape).length };
+    cure.filet.avant = netScore(before);
   }
   const of = (etat) => cure.constats.filter((c) => c.etat === etat);
   const fixed = of('corrigé');
-  const left = sortFindings([...of('ouvert'), ...of('non résolu')]);
+  const later = sortFindings(of('ouvert').filter((c) => !inScope(c) && !c.essais));
+  const left = sortFindings([...of('ouvert').filter((c) => !later.includes(c)), ...of('non résolu')]);
+  const leftLine = (c) => `- [${c.gravite}] ${c.titre} (${c.fichier || c.domaine}${c.issue ? `, issue #${c.issue}` : ''})${c.note ? ` : ${c.note}` : ''}`;
+  const note = after && netScore(after.essais);
   const pct = (n) => (n ? `${Math.round((100 * n.attrapes) / n.essayes)} %` : 'non mesuré');
   const measured = cure.filet?.avant || after;
+  const langs = [...new Set((after?.essais ?? sample).map((m) => LANG_NAMES[langOf(m.file)]).filter(Boolean))];
+  const scope = `${(note ?? cure.filet?.avant)?.aveugle ? `${(note ?? cure.filet.avant).essayes} bug(s) jamais montrés à l'IA` : 'bugs montrés à l\'IA qui a écrit les tests : note flatteuse'}${langs.length ? ` ; code ${langs.join(', ')} seulement` : ''}`;
+  // Le travail fait sur les bugs montrés, à part : il ne dit rien des bugs inconnus, mais sans lui le renfort semble n'avoir servi à rien.
+  const shown = blind.length ? trials.filter((m) => !m.temoin) : [];
+  const shownLeft = (cure.filet?.survivants ?? []).length;
+  const shownLine = shown.length && shown.length - shownLeft > shown.filter((m) => m.attrape).length ? `- Bugs montrés à l'IA pour écrire les tests : ${shown.filter((m) => m.attrape).length} sur ${shown.length} attrapés avant, ${Math.max(0, shown.length - shownLeft)} après` : '';
+  const part = (n) => `${Math.round((100 * n.executees) / n.lignes)} %`;
+  const ran = after?.couverture ?? null;
+  const ranBefore = cure.filet?.couvertureAvant ?? null;
+  const ranLine = ran ? `- Code JavaScript exécuté par les tests : ${ranBefore ? `${part(ranBefore)} avant, ` : ''}${part(ran)} après (${ran.lignes - ran.executees} lignes sur ${ran.lignes} sans aucun test)` : '';
+  const zones = cure.filet?.carte?.zones ?? [];
+  const worked = zones.filter((z) => z.apres);
+  const blocked = zones.filter((z) => z.etat === 'impossible');
   const idle = idleTests();
   const trial = readJson(TRIAL_FILE);
   const trialLine = trial?.avant && trial?.apres ? `- Épreuve du réel : ${trial.avant.constats.length} problème(s) avant, ${trial.apres.constats.length} après ; page la plus lente ${trial.avant.plusLente} ms avant, ${trial.apres.plusLente} ms après` : '';
@@ -2324,29 +3041,42 @@ async function cureReport() {
     `# Bilan de la cure : ${CONFIG.name}`, '',
     `- Défauts corrigés : ${fixed.length}, dont ${fixed.filter((c) => c.preuve === 'prouvee').length} prouvé(s) par un test`,
     `- Restent à traiter : ${left.length}`,
-    `- Bugs injectés attrapés par les tests : ${measured ? `${pct(cure.filet?.avant)} avant, ${pct(after)} après` : 'non mesuré'}`,
+    later.length ? `- Mineurs, gardés pour plus tard : ${later.length}` : '',
+    `- Bugs injectés attrapés par les tests : ${measured ? `${pct(cure.filet?.avant)} avant, ${pct(note)} après (${scope})` : 'non mesuré'}`,
+    ranLine,
+    shownLine,
+    note?.parLangage ? `- Par langage : ${Object.entries(note.parLangage).map(([name, n]) => { const old = cure.filet?.avant?.parLangage?.[name]; return `${name} ${old ? `${pct(old)} avant, ` : ''}${pct(n)} après (${n.essayes} bug(s))`; }).join(' ; ')}` : '',
     idle.length ? `- ${idleText(idle)}` : '',
     trialLine, '',
     ...(fixed.length ? ['## Corrigés', ...fixed.map((c) => `- [${c.gravite}] ${c.titre} (${c.commit}${c.preuve === 'prouvee' ? ', prouvé' : ''})`), ''] : []),
-    ...(left.length ? ['## À traiter', ...left.map((c) => `- [${c.gravite}] ${c.titre} (${c.fichier || c.domaine})${c.note ? ` : ${c.note}` : ''}`), ''] : []),
+    ...(left.length ? ['## À traiter', ...left.map(leftLine), ''] : []),
+    ...(later.length ? ['## Mineurs, pour plus tard', ...later.map(leftLine), ''] : []),
+    ...(worked.length ? ['## Zones testées', ...worked.map((z) => `- ${z.file}${z.fonctions?.length ? ` (${z.fonctions.slice(0, 5).join(', ')})` : ''} : ${z.avant.attrapes} bug(s) caché(s) attrapé(s) sur ${z.avant.essayes} avant, ${z.apres.attrapes} sur ${z.apres.essayes} après`), ''] : []),
+    ...(blocked.length ? ['## Zones impossibles à tester sans changer le code', ...blocked.map((z) => `- ${z.file} : ${z.note}`), ''] : []),
   ].filter((l, i, all) => l !== '' || all[i - 1] !== '');
   cure.fin = new Date().toISOString();
   cure.testsNonLances = idle;
-  cure.filet = { ...cure.filet, apres: after && { essayes: after.essayes, attrapes: after.attrapes } };
+  cure.filet = { ...cure.filet, apres: note, langages: langs, couvertureApres: ran };
   writeJson(CURE_FILE, cure);
   fs.writeFileSync(path.join(DIR, 'cure-bilan.md'), `${lines.join('\n')}\n`);
   say(`\n${lines.join('\n')}`);
-  return { outcome: 'bilan', detail: `${fixed.length} défaut(s) corrigé(s), ${left.length} restant(s) ; filet : ${measured ? `${pct(cure.filet.avant)} avant, ${pct(after)} après` : 'non mesuré'}.` };
+  return { outcome: 'bilan', detail: `${fixed.length} défaut(s) corrigé(s), ${left.length} restant(s)${later.length ? `, ${later.length} mineur(s) pour plus tard` : ''} ; filet : ${measured ? `${pct(cure.filet.avant)} avant, ${pct(note)} après` : 'non mesuré'}.` };
 }
 
 // ── Écriture dans l'historique, commune aux passes, aux phases de la Cure et à l'intégration d'un essaim.
 function recordEntry(state, entry) {
+  if (incidents.size && !entry.incidents) entry.incidents = [...incidents];
   if (!state.stats || typeof state.stats !== 'object' || !Number.isFinite(Number(state.stats.totalPasses))) {
     state.stats = {
       totalPasses: 0, commits: 0, noChange: 0, failed: 0, interrupted: 0, quotaHits: 0, tokens: 0,
-      catalogPasses: 0, issuePasses: 0, firstPassAt: null, lastPassAt: null,
+      catalogPasses: 0, issuePasses: 0, curePasses: 0, firstPassAt: null, lastPassAt: null,
     };
     for (const h of state.history || []) recordPassStat(state.stats, h);
+  } else if (state.stats.curePasses === undefined) {
+    // Anciens compteurs : les passes de Cure étaient rangées avec l'entretien. Le total ne change pas.
+    const cures = (state.history || []).filter((h) => String(h.id).startsWith('cure-') && !h.quota && !h.waiting && !h.interrupted).length;
+    state.stats.curePasses = Math.min(Number(state.stats.catalogPasses) || 0, cures);
+    state.stats.catalogPasses = (Number(state.stats.catalogPasses) || 0) - state.stats.curePasses;
   }
   recordPassStat(state.stats, entry);
   // Conserve l'historique intégral des passes au-delà de la fenêtre de 300 entrées de state.json.
@@ -2373,12 +3103,24 @@ function addChangelog(note) {
   if (res.status !== 0) throw new Error(`Mise à jour du changelog en échec : ${(res.stderr || res.stdout || '').trim()}`);
 }
 
-function commitAll(message) {
+function commitAll(message, note = null) {
   git('add', '-A');
   if (git('diff', '--cached', '--name-only', '--', '.auto-improve').trim()) git('reset', '-q', '--', '.auto-improve');
   try {
     git('commit', '-m', message);
   } catch (err) {
+    const script = path.join(ROOT, 'scripts', 'changelog.mjs');
+    if (!CHANGELOG && /scripts\/changelog\.mjs/.test(err.message || '') && fs.existsSync(script)) {
+      // Le projet exige une ligne de nouveautés que sa configuration n'annonce pas : elle est ajoutée ici.
+      const r = spawnSync(process.execPath, [script, note || 'Petites améliorations en coulisses.'], { cwd: ROOT, encoding: 'utf8', windowsHide: true });
+      if (r.status === 0) {
+        say('Ce projet exige une ligne dans son journal des nouveautés : ajoutée. Pour des textes plus précis, passe "changelog": true dans scripts/auto-improve/config.json.');
+        git('add', '-A');
+        if (git('diff', '--cached', '--name-only', '--', '.auto-improve').trim()) git('reset', '-q', '--', '.auto-improve');
+        git('commit', '-m', message);
+        return;
+      }
+    }
     if (!CHANGELOG && /changelog/i.test(err.message || '')) {
       throw new Error(`${err.message}\n\nAstuce : ce projet exige un changelog à chaque commit. Passe "changelog": true dans scripts/auto-improve/config.json.`);
     }
@@ -2423,7 +3165,8 @@ async function integrate(dir, state, { loser = false } = {}) {
           rollback(start);
         } else {
           addChangelog(note);
-          commitAll(message);
+          commitAll(message, note);
+          if (result.reserve) addReserve(finding, result.reserve);
           markBaseline(true);
           Object.assign(entry, { outcome: 'commit', detail: `${git('rev-parse', '--short', 'HEAD').trim()} ${entry.detail}` });
           if (motif) say(`__AIM_MOTIF__ ${JSON.stringify(motif)}`);
@@ -2467,6 +3210,10 @@ async function main() {
 
   if (flag('list')) return printList(state);
   if (flag('import-constats')) return importFindings();
+  if (flag('publier-constats')) {
+    publishFindings({ id: 'publier-constats' });
+    return syncCureIssues();
+  }
   if (flag('reset')) {
     saveState({ ...state, next: 0 });
     return say('Catalogue remis au premier sous-agent.');
@@ -2533,16 +3280,15 @@ async function main() {
     const survivors = loadCure().filet?.survivants ?? [];
     if (id !== 'filet' && !finding) throw new Error(`Le défaut ${id} n'existe plus dans la dernière Cure : ce correctif ne peut plus être retenté.`);
     if (finding && ['corrigé', 'écarté'].includes(finding.etat)) return say(`=== Résultat : rien à faire ===\nCe défaut est déjà ${finding.etat}.`);
-    if (id === 'filet' && !survivors.length) return say('=== Résultat : rien à faire ===\nPlus aucun bug injecté à couvrir.');
-    task = finding ? findingTask(finding) : netTask(survivors);
+    if (id === 'filet' && !survivors.length && !MAP_ON) return say('=== Résultat : rien à faire ===\nPlus aucun bug injecté à couvrir.');
+    task = finding ? findingTask(finding) : searchTask(patch.title);
   } else if (target || cure === 'suivant') {
     const finding = target ?? nextFinding();
     if (!finding) return say('=== Résultat : rien à faire ===\nCure : plus aucun constat ouvert.');
     task = findingTask(finding);
   } else if (cure === 'filet') {
-    const survivors = (loadCure().filet?.survivants ?? []).filter((m) => netCovers(m.file));
-    if (!survivors.length) return say('=== Résultat : rien à faire ===\nCure : aucun bug injecté n\'est passé, ou la mesure n\'est pas possible ici.');
-    task = netTask(survivors);
+    if (!MAP_ON && !openSurvivors().length) return say(NET_DONE);
+    task = searchTask();
   } else {
     if (forced) {
       index = TASKS.findIndex((t) => t.id === forced);
@@ -2550,7 +3296,7 @@ async function main() {
     } else {
       index = nextApplicable(index, loadProfile(), state.history);
     }
-    task = TASKS[index];
+    task = patch?.closes ? { ...TASKS[index], closes: patch.closes } : TASKS[index];
   }
   const announce = () => {
     if (task.id === REPAIR_ID) say(`\n=== ${CONFIG.name} : réparation ===`);
@@ -2640,7 +3386,7 @@ async function main() {
     if (phase) {
       const done = cure === 'audit' ? await cureAudit(state) : await cureReport();
       if (quotaHit) process.stdout.write(`\n__AIM_QUOTA__ ${JSON.stringify(quotaHit)}\n`);
-      recordEntry(state, { id: task.id, date: new Date().toISOString(), outcome: done.outcome, detail: done.detail, tokens: tokensUsed, interrupted: false, ...(quotaHit ? { quota: true } : {}) });
+      recordEntry(state, { id: task.id, date: new Date().toISOString(), outcome: done.outcome, detail: done.detail, tokens: tokensUsed, frais: freshTokens, interrupted: false, dureeMs: Math.round(process.uptime() * 1000), ...(quotaHit ? { quota: true } : {}) });
       saveState(state);
       fs.rmSync(LOCK_FILE, { force: true });
       say(`\n=== Résultat : ${done.outcome} ===\n${done.detail}`);
@@ -2652,9 +3398,28 @@ async function main() {
     if (stepCancellation.signal.aborted) return say('=== Résultat : étape passée ===');
     throw err;
   }
+  if (task.pick || (MAP_ON && !issueMode && task.area === 'tests' && !task.closed && task.scope !== 'report')) {
+    try {
+      if (task.pick) {
+        task = await task.pick();
+        if (!task) {
+          fs.rmSync(LOCK_FILE, { force: true });
+          return say(NET_DONE);
+        }
+      } else {
+        // Une passe ordinaire profite de la même carte : elle ne choisit plus sa fonction au hasard.
+        const zones = (await drawMap({}))?.zones.filter((z) => z.motif !== 'exécuté').slice(0, 5) ?? [];
+        if (zones.length) task = { ...task, focus: `${task.focus}\n\nAIM a lancé les tests du projet. Zones les plus exposées, à préférer, la première d'abord :\n${zones.map((z) => `- ${z.file}, lignes ${rangesText(z.lignes.slice(0, 8))}${z.fonctions.length ? ` (${z.fonctions.slice(0, 6).join(', ')})` : ''} : ${zoneReason[z.motif]}`).join('\n')}` };
+      }
+    } catch (err) {
+      fs.rmSync(LOCK_FILE, { force: true });
+      if (stepCancellation.signal.aborted) return say('=== Résultat : étape passée ===');
+      throw err;
+    }
+  }
   if (announceLate) announce();
 
-  const startHead = git('rev-parse', 'HEAD').trim();
+  let startHead = git('rev-parse', 'HEAD').trim();
   const logPath = path.join(LOG_DIR, `${stamp()}-${task.id}.log`);
   let outcome = 'échec';
   let detail = '';
@@ -2669,18 +3434,20 @@ async function main() {
   let finalReviewVerdict = null;
   // Écarts bloquants relevés par le gardien ; null tant qu'il n'a pas cherché.
   let guardKnown = null;
+  let reserveLeft = '';
 
-  const attempt = async (previous, canRetry, isFirstAttempt = false) => {
+  // `canAnswer` : un refus du relecteur peut encore être corrigé, même si c'était le dernier essai prévu.
+  const attempt = async (previous, canRetry, isFirstAttempt = false, canAnswer = canRetry) => {
     finalReviewVerdict = null;
     fs.rmSync(SUMMARY_FILE, { force: true });
-    const direct = issueMode && DIRECT_ISSUE_PROMPT
+    const direct = issueMode && task.issue && DIRECT_ISSUE_PROMPT
       ? `${DIRECT_ISSUE_PROMPT}
 
 Traite uniquement l’issue #${task.issue} dans cette étape. L’orchestrateur effectue les opérations Git après validation.
 Si une décision humaine est indispensable, écris « QUESTION: » suivi de la question dans le fichier de résumé prévu à la règle 9 et arrête-toi.
 
 ` : '';
-    const prompt = direct + buildPrompt(task, issueMode || task.closed ? [] : knownFindings(), memory) + (previous ? retryContext(previous) : '');
+    const prompt = direct + buildPrompt(task, issueMode || (task.closed && !task.zone) ? [] : knownFindings(), memory) + (previous ? retryContext(previous) : '');
     const gitBefore = gitSnapshot();
     const code = await runClaude(prompt, logPath, { appendLog: !isFirstAttempt });
     const trapped = restoreGit(gitBefore);
@@ -2703,16 +3470,17 @@ Si une décision humaine est indispensable, écris « QUESTION: » suivi de la q
     say('');
     // Garde le travail refusé. Si une nouvelle tentative est permise, conserve les fichiers en place (réparation rapide)
     // sauf si des fichiers protégés ont été touchés ou si la réparation sur place est désactivée.
-    const refuse = (reason, output = '', { forceRollback = false } = {}) => {
+    const refuse = (reason, output = '', { forceRollback = false, byReview = false, said = '' } = {}) => {
+      const again = canRetry || (byReview && canAnswer);
       detail = `${reason} : retour arrière.`;
-      const id = savePatch(task, detail, output);
+      const id = savePatch(task, detail, output, [...refusalsOf(previous), said].filter(Boolean));
       if (id) createdPatchIds.push(id);
       learn(task, reason, output);
       const lesson = lessonFrom(task, reason, output);
       if (lesson) newLessons.push(lesson);
-      const keepInPlace = Boolean(canRetry && id && !forceRollback && KEEP_WORKTREE_ON_RETRY);
+      const keepInPlace = Boolean(again && id && !forceRollback && KEEP_WORKTREE_ON_RETRY);
       if (!keepInPlace) rollback(startHead);
-      return canRetry && id ? { ...loadPatch(id), inPlace: keepInPlace } : undefined;
+      return again && id ? { ...loadPatch(id), inPlace: keepInPlace, byReview } : undefined;
     };
 
     if (trapped.length) {
@@ -2774,39 +3542,72 @@ Si une décision humaine est indispensable, écris « QUESTION: » suivi de la q
           ].filter(Boolean).join(' et ');
           return refuse(`Changement trop gros (${lines} lignes, ${files.length} fichiers)`, `Limites : ${limitsDesc}. Réduis le changement à l'essentiel.`);
         } else {
-          let failed = null;
-          let failOutput = '';
-          let timedOut = false;
-          for (const check of activeChecks()) {
-            say(`Vérification : ${check.label} …`);
-            const r = await runCheck(check, files);
+          const guarded = (GUARD === 'toujours' || (GUARD === 'cure' && task.finding)) && !task.noProof && files.some(isCode) && projectHasTests();
+          // Tests longs et relecture avancent ensemble. Pas quand le gardien ou une tâche échange les fichiers pendant ce temps.
+          const together = Boolean(REVIEWER && REVIEW_DURING_TESTS_MS && !guarded && !task.validate);
+          const quick = activeChecks().filter((c) => !together || !c.command);
+          const long = activeChecks().filter((c) => !quick.includes(c));
+          const stuckTests = async (own, review = '') => refuse(
+            `Tests qui ne se terminent pas${refusedBy(review) ? ', et changement refusé par la contre-expertise' : ''}`,
+            `${await nameStuck(own)}${own.join(', ')} : lancés seuls, ces tests ne finissent pas. Un serveur, une minuterie ou un processus reste sans doute ouvert, ou une attente n'aboutit jamais. Ferme tout à la fin de chaque test, ou teste la fonction directement.${review ? `\n\nRelecture :\n${review}` : ''}`,
+            { byReview: refusedBy(review), said: review },
+          );
+          // Le test fautif est nommé : l'auteur n'a pas à le chercher parmi les autres.
+          const nameStuck = async (own) => {
+            const command = nodeTestProject() && targetedCommands(own)?.[0];
+            if (!command) return '';
+            const r = await spawnCheck(command.replace('--test', `--test ${NO_HANG.join(' ').replace('30000', '10000')}`), [], { shell: true, deadline: Date.now() + 60_000 });
             stepCancellation.signal.throwIfAborted();
-            if (r.status !== 0) {
-              failed = check.label;
-              failOutput = `${r.stdout ?? ''}${r.stderr ?? ''}`;
-              timedOut = Boolean(r.timedOut);
-              break;
-            }
-          }
-          if (failed) {
+            const at = r.stdout.indexOf('failing tests:');
+            return at < 0 ? '' : `${clip(r.stdout.slice(at), 1200)}\n\n`;
+          };
+          const failure = async (f, review = '') => {
+            const { label: failed, output: failOutput, timedOut } = f;
             fs.appendFileSync(logPath, `
 
 --- ${failed} ${timedOut ? 'bloquée (délai dépassé)' : 'en échec'} : retour arrière.
 ${failOutput}`);
             if (timedOut) {
-              // Une vérification bloquée ne dit rien du correctif : on le garde, sans seconde tentative.
+              // Ses propres tests se bloquent-ils aussi, lancés seuls ? L'auteur peut alors les réparer.
+              if (f.ownStuck) return stuckTests(f.ownStuck, review);
+              // Sinon, une vérification bloquée ne dit rien du correctif : on le garde, sans seconde tentative.
               const reason = `${failed} : délai dépassé`;
               detail = `${reason} : retour arrière.`;
-              const id = savePatch(task, detail, failOutput);
+              const id = savePatch(task, detail, failOutput, [...refusalsOf(previous), review].filter(Boolean));
               if (id) createdPatchIds.push(id);
               rollback(startHead);
               return undefined;
             }
+            // Les deux motifs partent ensemble : l'auteur les corrige en un seul essai.
+            if (review) return refuse(`${failed} en échec${refusedBy(review) ? ', et changement refusé par la contre-expertise' : ''}`, `${failOutput.slice(-1500)}\n\nRelecture :\n${review}`, { byReview: refusedBy(review), said: review });
             return refuse(`${failed} en échec`, failOutput);
+          };
+          const own = files.filter((x) => isTest(x) && CODE_RE.test(x) && fs.existsSync(path.join(ROOT, x)));
+          const check = async (list) => {
+            const f = await runChecks(list, files);
+            if (f?.timedOut) {
+              if (own.length && targetedCommands(own) && (await runTests(own, { timeoutMs: OWN_TESTS_TIMEOUT_MS }))?.timedOut) f.ownStuck = own;
+              stepCancellation.signal.throwIfAborted();
+            }
+            return f;
+          };
+          // Un test écrit par l'auteur qui ne finit jamais bloquerait toute la suite jusqu'au délai : il est essayé seul avant.
+          // Seul, il ne dure pas deux fois plus longtemps que la suite entière.
+          const ownNeverEnds = async () => {
+            if (!own.length || !suiteTime() || !targetedCommands(own)) return false;
+            say(`Essai des tests modifiés seuls : ${own.join(', ')} …`);
+            const alone = await runTests(own, { timeoutMs: Math.min(CHECK_TIMEOUT_MS, Math.max(OWN_TESTS_TIMEOUT_MS, 2 * suiteTime())) });
+            stepCancellation.signal.throwIfAborted();
+            return Boolean(alone?.timedOut);
+          };
+          if (quick.some((c) => c.command) && await ownNeverEnds()) return stuckTests(own);
+          const early = await check(quick);
+          if (early) {
+            return failure(early);
           } else {
             // Le résumé est lu avant la relecture, qui ne doit pas pouvoir l'influencer.
             const summary = readSummary();
-            const checked = task.validate ? await task.validate(files) : { ok: true };
+            const checked = task.validate ? await task.validate(files, { canRetry }) : { ok: true };
             if (!checked.ok) return refuse(checked.reason, checked.output);
             proof = null;
             if (PROOF !== 'off' && !task.noProof && /^\W*(fix|security|hotfix)\b/i.test(summary) && files.some(isCode) && projectHasTests()) {
@@ -2821,7 +3622,7 @@ ${failOutput}`);
               }
             }
             let guardNote = '';
-            if ((GUARD === 'toujours' || (GUARD === 'cure' && task.finding)) && !task.noProof && files.some(isCode) && projectHasTests()) {
+            if (guarded) {
               // Sans relecteur, personne d'autre ne verrait un écart introduit par la réparation : il cherche à chaque fois.
               const guard = guardKnown && REVIEWER
                 ? (guardKnown.length ? await guardBehavior(task, files, logPath, guardKnown) : { status: 'stable', found: [] })
@@ -2846,12 +3647,39 @@ ${failOutput}`);
                 const wanted = summary.match(/^\W*Changement voulu\s*:\s*(\S.*)$/im);
                 say(`Gardien : ${list}`);
                 if (!wanted) {
-                  return refuse('Comportement modifié en dehors du défaut', `${guard.found.map((f) => `${f.resume}\nCe test réussit sur l'ancien code et échoue sur le tien :\n${f.test}\n${f.output}`).join('\n\n')}\n\nRétablis l'ancien résultat tout en gardant la correction. Seulement si le défaut ne peut pas être corrigé autrement, ajoute au résumé une ligne « Changement voulu : raison ».`);
+                  return refuse('Comportement modifié en dehors du défaut', `${guard.found.map((f, i) => `Écart ${i + 1} : ${f.resume}\nLe test ${guardTestFile(f.test, i)} (à lire en entier) réussit sur l'ancien code et échoue sur le tien :\n${f.output.slice(-600)}`).join('\n\n')}\n\nRétablis l'ancien résultat tout en gardant la correction. Seulement si le défaut ne peut pas être corrigé autrement, ajoute au résumé une ligne « Changement voulu : raison ».`);
                 }
                 guardNote = [guardNote, `Comportement modifié, vérifié par le gardien : ${list}`].filter(Boolean).join('\n');
               } else if (!minor.length) say(`Gardien : ${{ stable: 'aucun autre comportement modifié.', impossible: 'vérification impossible sur ce projet.', indetermine: 'pas de réponse exploitable.' }[guard.status]}`);
             }
-            const review = REVIEWER ? await reviewDiff(task, logPath, previous, proof) : { ok: true };
+            if (long.length && proof?.status !== 'prouvee' && await ownNeverEnds()) return stuckTests(own);
+            const relire = (running = null) => reviewDiff(task, logPath, previous, proof, !canAnswer, running);
+            let late = null;
+            let review;
+            if (long.length) {
+              let ended = false;
+              let crash = null;
+              const running = check(long).catch((err) => { crash = err; return null; }).finally(() => { ended = true; });
+              let timer;
+              late = await Promise.race([running, new Promise((resolve) => { timer = setTimeout(resolve, REVIEW_DURING_TESTS_MS, null); })]);
+              clearTimeout(timer);
+              if (!ended) {
+                const content = () => files.map((f) => { try { return fs.readFileSync(path.join(ROOT, f), 'base64'); } catch { return ''; } }).join('\n');
+                const written = content();
+                // Même si la relecture tombe en panne, les tests ne doivent pas continuer derrière elle.
+                try { review = await relire(running); } finally { late = await running; }
+                // Les tests ont laissé des fichiers, sans toucher au travail relu : la relecture est refaite avec eux, comme d'habitude.
+                if (review.touched && !crash && !late && content() === written) review = null;
+              }
+              if (crash) throw crash;
+              stepCancellation.signal.throwIfAborted();
+              if (late && !review?.quota) {
+                // Une remarque mineure part aussi : l'auteur reprend son travail de toute façon, et elle se perdrait.
+                const said = review?.reserve ? `${MINOR} ${review.reserve}` : review && !review.ok && review.diff ? verdictText(review.output) : '';
+                return failure(late, said);
+              }
+            }
+            review ??= REVIEWER ? await relire() : { ok: true };
             stepCancellation.signal.throwIfAborted();
             finalReviewVerdict = review.verdict ?? null;
             if (review.quota) {
@@ -2860,7 +3688,8 @@ ${failOutput}`);
               rollback(startHead);
             } else if (!review.ok) {
               // Seul un vrai rejet est renvoyé à l'auteur ; une relecture sans verdict ne l'est pas.
-              const next = refuse(review.reason, review.output, { forceRollback: !review.diff });
+              const said = review.diff ? verdictText(review.output) : '';
+              const next = refuse(review.reason, said || review.output, { forceRollback: !review.diff, byReview: Boolean(review.diff), said });
               if (review.diff) return next;
             } else {
             const lines0 = summary.split('\n');
@@ -2871,7 +3700,7 @@ ${failOutput}`);
             const body = [...lines0.slice(1).filter((l) => !isNote(l)), ...(proof ? ['', `Preuve : ${PROOF_TEXT[proof.status]}${proof.status === 'prouvee' ? ` (${proof.tests.join(', ')})` : ''}.`] : []), ...(checked.note ? ['', checked.note] : []), ...(guardNote ? ['', guardNote] : []), ...(review.warning ? ['', review.warning] : [])].join('\n').trim();
             const email = { claude: 'noreply@anthropic.com', agy: 'noreply@antigravity.google', codex: 'noreply@openai.com' }[PROVIDER];
             const coAuthor = `${PROVIDER_NAMES[PROVIDER]} (${MODEL}) <${email}>`;
-            const message = `${subject}\n\n${body ? `${body}\n\n` : ''}${task.issue ? `Fixes #${task.issue}\n\n` : ''}Sous-agent automatique : ${task.id}\n\nCo-Authored-By: ${coAuthor}`;
+            const message = `${subject}\n\n${body ? `${body}\n\n` : ''}${task.issue ?? task.closes ? `Fixes #${task.issue ?? task.closes}\n\n` : ''}Sous-agent automatique : ${task.id}\n\nCo-Authored-By: ${coAuthor}`;
             const motif = proof?.status === 'prouvee' && ['sécurité', 'bugs', 'données', 'performance'].includes(task.area)
               ? { domaine: task.area, titre: clip(subject.replace(/^[^:]*:\s*/, ''), 140), resume: clip(body.split('\n').slice(0, 3).join(' '), 400) } : null;
             if (DELIVERY) {
@@ -2879,14 +3708,26 @@ ${failOutput}`);
               fs.mkdirSync(DELIVERY, { recursive: true });
               writeWorkingDiff(path.join(DELIVERY, 'travail.patch'));
               writeJson(path.join(DELIVERY, 'tests.json'), Object.fromEntries((proof?.status === 'prouvee' ? proof.tests : []).map((f) => [f, fs.readFileSync(path.join(ROOT, f), 'utf8')])));
-              deliveredWork = { message, note, motif, lignes: lines };
+              deliveredWork = { message, note, motif, lignes: lines, reserve: review.reserve };
               outcome = 'livré';
               detail = `${subject} (${lines} lignes, ${files.length} fichier(s))`;
               return undefined;
             }
             addChangelog(note);
-            commitAll(message);
+            try {
+              commitAll(message, note);
+            } catch (err) {
+              // Le dépôt refuse ce commit (règle du projet) : l'auteur la lit et s'y plie, son travail n'est pas perdu.
+              if (/index\.lock|user\.(?:name|email)|tell me who you are|gpg/i.test(err.message)) throw err;
+              git('reset', '-q');
+              // La ligne du journal des nouveautés sera réécrite au prochain essai.
+              const extra = changedFiles().filter((f) => !files.includes(f) && !f.startsWith('.auto-improve/'));
+              if (extra.length) git('checkout', '-q', '--', ...extra);
+              return refuse('Commit refusé par une règle du projet', err.message.slice(-3000));
+            }
             task.committed?.();
+            if (review.reserve) addReserve(task.finding, review.reserve);
+            if (review.reserve && !task.finding) reserveLeft = review.reserve;
             if (motif) say(`__AIM_MOTIF__ ${JSON.stringify(motif)}`);
             stepCanBeCancelled = false;
             if (process.connected) process.send('commit-termine');
@@ -2920,15 +3761,24 @@ ${failOutput}`);
     stepCancellation.signal.throwIfAborted();
     if (!stopped && !quotaHit) {
       let currentPatch = patch ?? autoPatch;
-      for (let retryIdx = 0; retryIdx <= MAX_RETRIES; retryIdx++) {
+      if (currentPatch && KEEP_WORKTREE_ON_RETRY && applyPatch(currentPatch)) {
+        say('Le correctif refusé est remis en place : la passe repart de lui.');
+        currentPatch = { ...currentPatch, inPlace: true };
+      }
+      if (currentPatch && task.failures) currentPatch = { ...currentPatch, passes: task.failures };
+      // Les essais pris par des tests en échec ne privent pas l'auteur de répondre à son premier refus de relecture.
+      let answered = !ANSWER_REVIEW || MAX_RETRIES === 0;
+      for (let retryIdx = 0; ; retryIdx++) {
         const canRetry = retryIdx < MAX_RETRIES;
-        rejected = await attempt(currentPatch, canRetry, retryIdx === 0);
+        rejected = await attempt(currentPatch, canRetry, retryIdx === 0, canRetry || (retryIdx === MAX_RETRIES && !answered));
+        if (rejected?.byReview) answered = true;
         if (!rejected || quotaHit || outcome === 'commit' || outcome === 'livré') break;
-        if (TOKEN_CAP && freshTokens >= TOKEN_CAP) {
-          if (canRetry) say(`Plafond de tokens atteint (${freshTokens.toLocaleString('fr-FR')} hors cache) : pas de nouvelle tentative.`);
+        if (tokensSpent()) {
+          incidents.add('plafond-tokens');
+          say(`Plafond de tokens atteint (${freshTokens.toLocaleString('fr-FR')} hors cache) : pas de nouvelle tentative.`);
           break;
         }
-        say(`Nouvelle tentative${rejected.inPlace ? ' (réparation rapide sur place)' : ''} (${retryIdx + 1}/${MAX_RETRIES}) …`);
+        say(`Nouvelle tentative${rejected.inPlace ? ' (réparation rapide sur place)' : ''} (${canRetry ? `${retryIdx + 1}/${MAX_RETRIES}` : 'en réponse à la relecture'}) …`);
         currentPatch = rejected;
       }
       if (outcome !== 'commit') rollback(startHead);
@@ -2967,8 +3817,76 @@ ${failOutput}`);
   const pendingAfter = readPendingFindings().length;
   const addedFindings = Math.max(0, pendingAfter - pendingBefore);
   let publishError = null;
+  // Un défaut vu puis mal corrigé, ou signalé par le relecteur, ne doit pas se perdre : il a son issue lui aussi.
+  const ownFinding = !task.finding && !repairing && !task.closed;
+  const subject = readSummary().split('\n')[0] ?? '';
+  let lostTitle = '';
+  if (ownFinding && !issueMode && outcome === 'échec' && !interrupted && !quotaHit && /^\W*(?:fix|perf|security|hotfix)\b/i.test(subject)) {
+    lostTitle = clip(subject.replace(/^[^:]*:\s*/, ''), 140);
+    addPending(lostTitle, `${readSummary().split('\n').slice(1).join('\n').trim()}\n\nUne correction a été écrite, mais refusée : ${detail} Elle est gardée dans « Correctifs refusés ».`);
+  }
+  // Le titre dit le problème restant ; d'où il vient est dans le texte.
+  const reserveTitle = (text) => clip(text.split(/(?<=[.!?])\s/)[0], 140).replace(/\n/g, ' ');
+  const addReserveIssue = (text) => addPending(reserveTitle(text), `${text}\n\nRelevé par le relecteur pendant : ${task.title}`);
+  let pushError;
+  const pushMain = async () => {
+    if (!(issueMode && DIRECT_ISSUE_PROMPT && BRANCH === 'main')) return false;
+    const pushed = await spawnCheck('git', ['push', 'origin', 'HEAD:refs/heads/main'], { deadline: Date.now() + CHECK_TIMEOUT_MS });
+    pushError = pushed.status === 0 ? undefined : `Commit local créé. Échec du push : ${(pushed.stderr || pushed.stdout).trim()}`;
+    return pushed.status === 0;
+  };
+  let retouched = '';
+  // Le renfort des tests n'a pas de défaut à lui dans la Cure : sa remarque suit le chemin des passes ordinaires.
+  const netReserve = task.id === 'cure-filet' && Boolean(reserveLeft);
+  if ((ownFinding || netReserve) && reserveLeft) {
+    const reserve = reserveLeft;
+    // Écrite d'abord : une retouche coupée en route ne perd pas la remarque.
+    addReserveIssue(reserve);
+    if (RETOUCH && outcome === 'commit' && !DELIVERY && !quotaHit && !tokensSpent()) {
+      // La correction est déjà à l'abri : la retouche ne peut plus la compromettre.
+      await pushMain();
+      const kept = { task, outcome, detail, interrupted, proof, finalReviewVerdict, startHead, summary: readSummary(), patches: createdPatchIds.length };
+      say(`\nRetouche : ${clip(reserve, 300)}`);
+      reserveLeft = '';
+      guardKnown = null;
+      outcome = 'échec';
+      startHead = git('rev-parse', 'HEAD').trim();
+      task = {
+        id: kept.task.id, area: kept.task.area, scope: 'fix', sensitive: kept.task.sensitive, closed: true, title: clip(`Retouche : ${reserve}`, 200),
+        focus: `Le dernier commit (git show HEAD) corrige « ${kept.task.title} ». Le relecteur l'a accepté en signalant ce seul problème restant :\n${reserve}\n\nCorrige uniquement ce problème, par le plus petit changement possible. Si la correction demande plus qu'une petite retouche, ne modifie rien.`,
+      };
+      try {
+        fs.writeFileSync(LOCK_FILE, String(process.pid));
+        await attempt(null, false);
+      } catch (err) {
+        say(`[avertissement] Retouche interrompue : ${err instanceof Error ? err.message : String(err)}`);
+        if (err?.keepFiles) throw err;
+      } finally {
+        fs.rmSync(LOCK_FILE, { force: true });
+      }
+      const done = outcome === 'commit';
+      if (!done) rollback(startHead);
+      for (const pid of createdPatchIds.splice(kept.patches)) removePatch(pid);
+      retouched = done ? 'faite' : 'abandonnée';
+      const sha = done ? detail.split(' ')[0] : '';
+      ({ task, outcome, detail, interrupted, proof, finalReviewVerdict, startHead } = kept);
+      quotaHit = null;
+      fs.writeFileSync(SUMMARY_FILE, kept.summary);
+      if (done) {
+        dropPending(reserveTitle(reserve));
+        if (reserveLeft) addReserveIssue(reserveLeft);
+        detail += ` · Remarque du relecteur corrigée aussi (${sha})`;
+      }
+      say(done ? 'Retouche faite : la remarque du relecteur est corrigée.' : 'Retouche abandonnée : la correction reste en place et la remarque devient une issue.');
+    }
+  }
+  if (!DELIVERY) for (const [f, text] of unstable) addPending(`${UNSTABLE_TITLE}${f}`, `Ce test a échoué avec toute la suite, puis réussi sans que rien ait changé. Il fait perdre des essais aux corrections suivantes.\n\n\`\`\`\n${text}\n\`\`\``);
   try {
-    if (!task.closed) publishFindings(task);
+    const numbers = task.closed && !task.zone && !unstable.size && !netReserve ? null : publishFindings(task);
+    // Ce correctif, retenté plus tard, fermera l'issue.
+    const number = lostTitle && numbers?.get(titleKey(lostTitle));
+    const metaFile = createdPatchIds.length ? path.join(PATCH_DIR, `${createdPatchIds.at(-1)}.json`) : null;
+    if (number && metaFile && fs.existsSync(metaFile)) writeJson(metaFile, { ...readJson(metaFile, {}), closes: number });
   } catch (err) {
     publishError = err;
     say(`Constats non publiés : ${err instanceof Error ? err.message : String(err)}`);
@@ -2988,6 +3906,9 @@ ${failOutput}`);
 
   // En cas d'échec, on n'avance pas next pour ne pas sauter d'axe lors d'un incident passager.
   if (outcome === 'commit') {
+    // L'issue d'un défaut de la Cure, corrigée par une passe d'issues : le bilan de la Cure le sait aussi.
+    const twin = task.issue && loadCure().constats.find((c) => c.issue === task.issue && c.etat !== 'corrigé');
+    if (twin) markFinding(twin.id, outcome, detail, proof?.status);
     for (const pid of createdPatchIds) removePatch(pid);
     if (patch) removePatch(patch.id);
     if (autoPatch) removePatch(autoPatch.id);
@@ -3008,26 +3929,25 @@ ${failOutput}`);
   // Le pipeline raconte le résultat sur l'issue (sauf quota : la tâche sera refaite).
   if (pipelineMeta && !stopped && !quotaHit) postComment(task.issue, resultComment(outcome, detail));
   const entry = {
-    id: task.id, date: new Date().toISOString(), outcome, detail, tokens: tokensUsed, interrupted,
+    id: task.id, date: new Date().toISOString(), outcome, detail, tokens: tokensUsed, frais: freshTokens, interrupted,
+    moteur: `${PROVIDER}:${MODEL}`, ...(REVIEWER ? { relecteur: `${REVIEWER}:${REVIEW_MODEL}` } : {}), dureeMs: Math.round(process.uptime() * 1000),
+    ...(incidents.size ? { incidents: [...incidents] } : {}),
     ...(quotaHit ? { quota: true } : {}),
     ...(outcome === 'en attente' || stopped?.waiting ? { waiting: true } : {}),
     ...(pipelineMeta ? { pipeline: pipelineMeta } : {}),
     ...(proof ? { preuve: proof.status } : {}),
+    ...(retouched ? { retouche: retouched } : {}),
   };
   if (DELIVERY) writeJson(path.join(DELIVERY, 'resultat.json'), { entry, finding: task.finding, resume: readSummary(), lecons: newLessons, ...deliveredWork });
   else if (task.finding && !quotaHit && !interrupted) markFinding(task.finding, outcome, detail, proof?.status);
+  if (!quotaHit && !interrupted) task.tried?.();
   if (outcome === 'commit') markBaseline(true);
   if (motifs.length && !quotaHit && !interrupted) state.motifsVus = [...(state.motifsVus ?? []), ...motifs.map((m) => m.id)].slice(-300);
   recordEntry(state, entry);
   if (!forced && !repairing && ((outcome !== 'échec' && !quotaHit) || stuck || abandoned)) state.next = (index + 1) % TASKS.length;
   saveState(state);
 
-  let pushError;
-  if (outcome === 'commit' && issueMode && DIRECT_ISSUE_PROMPT && BRANCH === 'main') {
-    const pushed = await spawnCheck('git', ['push', 'origin', 'HEAD:refs/heads/main'], { deadline: Date.now() + CHECK_TIMEOUT_MS });
-    if (pushed.status === 0) detail += ' · Poussé sur main';
-    else pushError = `Commit local créé. Échec du push : ${(pushed.stderr || pushed.stdout).trim()}`;
-  }
+  if (outcome === 'commit' && await pushMain()) detail += ' · Poussé sur main';
 
   if (REVIEWER) say(`\nContre-expertise finale : ${finalReviewVerdict ?? 'sans verdict'}`);
   say(`${REVIEWER ? '' : '\n'}=== Résultat : ${pushError ? 'échec' : outcome} ===`);
