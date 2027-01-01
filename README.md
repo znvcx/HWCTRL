@@ -63,14 +63,14 @@ Au premier lancement, HWCTRL demande s'il peut vous compter parmi ses utilisateu
     dotnet test tests\HWCTRL.Tests       # ou %LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe si le SDK n'est pas dans le PATH
     node --test "tests/web/*.test.*js"   # tests de l'interface (Node 22 ou plus)
     HWCTRL.exe --demo                    # machine simulée, sans droits administrateur
-    HWCTRL.exe --check rapport.txt       # teste les commandes sur le matériel réel
+    HWCTRL.exe --check rapport.txt       # teste les commandes sur le matériel réel (HWCTRL fermé, droits administrateur)
 
 | Dossier | Contenu |
 |---|---|
-| `src/HWCTRL/Core` | Configuration, journal |
+| `src/HWCTRL/Core` | Configuration, catalogue (profils, sources, effets), participation, journal |
 | `src/HWCTRL/Hardware` | Sondes, régulation des ventilateurs (`IHardwareSource`) |
 | `src/HWCTRL/Lighting` | Effets, moteur RGB (`ILightBackend`) |
-| `src/HWCTRL/App` | Fenêtre, zone de notification, liaison avec l'interface |
+| `src/HWCTRL/App` | Fenêtre, zone de notification, liaison avec l'interface, partage des températures, diagnostic (`--check`) |
 | `src/HWCTRL/web` | Interface (HTML, CSS, JavaScript sans dépendance) |
 
 Ajouter un effet : une ligne dans `Catalog.Effects` (`src/HWCTRL/Core/Catalog.cs`) et son rendu dans `Effects.Render` (`src/HWCTRL/Lighting/Effects.cs`).
